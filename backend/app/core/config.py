@@ -28,6 +28,8 @@ class Settings(BaseSettings):
     CORS_ORIGINS: str = os.getenv("CORS_ORIGINS", "http://localhost:3000")
     CONFIDENCE_REVIEW_THRESHOLD: float = 0.80
 
+    model_config = {"env_file": ".env", "extra": "ignore"}
+
 
 @lru_cache()
 def get_settings() -> Settings:

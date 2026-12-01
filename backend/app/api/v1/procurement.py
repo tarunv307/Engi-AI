@@ -266,3 +266,128 @@ def query_engineering_assistant(
         "deterministic_validation": validation_notes or ["No validation issues currently recorded."],
         "ai_interpretation": interpretation,
     }
+
+
+@router.get("/projects/{project_id}/reports/{report_type}")
+def generate_project_report(
+    project_id: int,
+    report_type: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """
+    Unified Reports Center endpoint supporting:
+    extracted_data, validation, mds, vendor_comparison, tbe, deviations, clarifications
+    """
+    from app.models import Document, MDSItem, MDSVersion, ValidationRun
+
+    if report_type == "extracted_data":
+        params = db.query(ExtractedParameter).filter(ExtractedParameter.project_id == project_id).all()
+        docs = {d.id: d.filename for d in db.query(Document).filter(Document.project_id == project_id).all()}
+        return {
+            "title": "Extracted Engineering Data Report",
+            "rows": [
+                {
+                    "Document": docs.get(p.document_id, str(p.document_id)),
+                    "Parameter": p.parameter_name,
+                    "Value": p.value,
+                    "Unit": p.original_unit or "",
+                    "SI Normalized": f"{p.normalized_value} {p.normalized_unit or ''}".strip() if p.normalized_value is not None else "",
+                    "Confidence": f"{int(p.confidence_score * 100)}%",
+                    "Review Status": p.review_status,
+                }
+                for p in params
+            ],
+        }
+
+    if report_type == "validation":
+        run = db.query(ValidationRun).filter(ValidationRun.project_id == project_id).order_by(ValidationRun.created_at.desc()).first()
+        issues = db.query(ValidationIssue).filter(ValidationIssue.validation_run_id == run.id).all() if run else []
+        return {
+            "title": "Engineering Validation Report",
+            "rows": [
+                {
+                    "Rule ID": i.rule_id,
+                    "Parameter": i.parameter_key,
+                    "Severity": i.severity,
+                    "Inputs": i.input_values or "",
+                    "Expected": i.expected_criteria or "",
+                    "Explanation": i.explanation,
+                    "Overridden": "Yes" if i.overridden else "No",
+                }
+                for i in issues
+            ],
+        }
+
+    if report_type == "mds":
+        ver = db.query(MDSVersion).filter(MDSVersion.project_id == project_id).order_by(MDSVersion.version_number.desc()).first()
+        items = db.query(MDSItem).filter(MDSItem.mds_version_id == ver.id).all() if ver else []
+        return {
+            "title": f"Mechanical Data Sheet (v{ver.version_number if ver else 1})",
+            "rows": [
+                {
+                    "Group": i.parameter_group,
+                    "Parameter": i.parameter_name,
+                    "Required Value": i.required_value,
+                    "Unit": i.unit or "",
+                    "Criticality": i.criticality,
+                    "Approved": "Yes" if i.approved else "No",
+                }
+                for i in items
+            ],
+        }
+
+    run = db.query(ComparisonRun).filter(ComparisonRun.project_id == project_id).order_by(ComparisonRun.created_at.desc()).first()
+    if report_type in ("vendor_comparison", "tbe"):
+        comps = db.query(ComplianceResult).filter(ComplianceResult.comparison_run_id == run.id).all() if run else []
+        return {
+            "title": "Technical Bid Evaluation (TBE) & Vendor Comparison Report" if report_type == "tbe" else "Vendor Comparison Report",
+            "ranking": (run.summary_json or {}).get("ranking", []) if run else [],
+            "rows": [
+                {
+                    "Vendor": c.vendor_name,
+                    "Parameter": c.parameter_name,
+                    "Criticality": c.criticality,
+                    "Required": c.required_value,
+                    "Offered": c.offered_value or "Not Specified",
+                    "Classification": c.status,
+                    "Deviation Type": c.deviation_type or "",
+                    "Explanation": c.explanation or "",
+                }
+                for c in comps
+            ],
+        }
+
+    if report_type == "deviations":
+        devs = db.query(DeviationRegister).filter(DeviationRegister.comparison_run_id == run.id).all() if run else []
+        return {
+            "title": "Vendor Deviation Register",
+            "rows": [
+                {
+                    "Vendor": d.vendor_name,
+                    "Parameter": d.parameter_name,
+                    "Severity": d.severity,
+                    "Description": d.description,
+                }
+                for d in devs
+            ],
+        }
+
+    if report_type == "clarifications":
+        clars = db.query(ClarificationQuestion).filter(ClarificationQuestion.project_id == project_id).all()
+        return {
+            "title": "Vendor Clarification Questions Report",
+            "rows": [
+                {
+                    "Vendor": c.vendor_name,
+                    "Parameter": c.parameter_name,
+                    "Requirement": c.original_requirement,
+                    "Submitted": c.submitted_value or "Not Submitted",
+                    "Question": c.suggested_question,
+                    "Status": c.review_status,
+                }
+                for c in clars
+            ],
+        }
+
+    raise HTTPException(status_code=400, detail=f"Unknown report type '{report_type}'")

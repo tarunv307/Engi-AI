@@ -1,3 +1,4 @@
+import os
 from datetime import datetime, timezone
 from typing import Dict
 
@@ -26,36 +27,93 @@ def execute_document_pipeline(db: Session, document_id: int, job_id: str) -> Dic
 
     try:
         job.status = "Running"
-        job.stage = "Parsing"
+        job.stage = "Reading documents"
         doc.processing_status = "Processing"
         db.commit()
 
         # 1. Parse pages/sheets
         pages = parse_document_pages(doc.storage_path, doc.filename)
         db.query(DocumentPage).filter(DocumentPage.document_id == doc.id).delete()
+        total_chars = 0
         for p in pages:
+            txt = p.get("raw_text") or ""
+            total_chars += len(txt.strip())
             db.add(
                 DocumentPage(
                     document_id=doc.id,
                     page_number=p["page_number"],
                     sheet_name=p.get("sheet_name"),
-                    raw_text=p.get("raw_text"),
+                    raw_text=txt,
                     tables_json=p.get("tables_json"),
                 )
             )
         doc.page_count = len(pages)
-        job.stage = "AI Extraction"
+
+        if total_chars == 0:
+            doc.processing_status = "Failed"
+            job.status = "Failed"
+            job.stage = "Reading documents"
+            job.error_message = (
+                f"No readable text could be extracted from '{doc.filename}'. "
+                "If this is a scanned PDF, please provide a text-searchable PDF, Excel, or Word file."
+            )
+            job.updated_at = datetime.now(timezone.utc)
+            db.commit()
+            return {"status": "Failed", "error": job.error_message}
+
+        job.stage = "Extracting engineering parameters"
         db.commit()
 
         # 2. Extract structured parameters
         extracted = extract_structured_parameters(pages, doc.category)
 
-        if doc.category == "Vendor Technical Offer" and doc.vendor_id:
-            offer = (
-                db.query(VendorOffer)
-                .filter(VendorOffer.document_id == doc.id)
-                .first()
+        # Always persist ExtractedParameter + ParameterEvidence so Engineering Review shows every document
+        db.query(ExtractedParameter).filter(ExtractedParameter.document_id == doc.id).delete()
+        for item in extracted:
+            ep = ExtractedParameter(
+                project_id=doc.project_id,
+                document_id=doc.id,
+                parameter_key=item["parameter_key"],
+                parameter_name=item["parameter_name"],
+                value=item["value"],
+                original_value=item["original_value"],
+                original_unit=item["original_unit"],
+                normalized_value=item["normalized_value"],
+                normalized_unit=item["normalized_unit"],
+                extraction_method=item["extraction_method"],
+                confidence_score=item["confidence_score"],
+                review_status="Needs Review" if item["confidence_score"] < 0.80 else "Pending",
             )
+            db.add(ep)
+            db.flush()
+            db.add(
+                ParameterEvidence(
+                    parameter_id=ep.id,
+                    document_id=doc.id,
+                    page_number=item["page_number"],
+                    sheet_name=item.get("sheet_name"),
+                    cell_reference=item.get("cell_reference"),
+                    bbox_json=item.get("bbox_json"),
+                    snippet=item.get("snippet"),
+                )
+            )
+
+        # If Vendor Technical Offer, also map to Vendor & VendorParameter
+        if doc.category == "Vendor Technical Offer":
+            if not doc.vendor_id:
+                base_name = os.path.splitext(doc.filename)[0].replace("_", " ").replace("-", " ").strip().title()[:60]
+                vendor = (
+                    db.query(Vendor)
+                    .filter(Vendor.project_id == doc.project_id, Vendor.name == base_name)
+                    .first()
+                )
+                if not vendor:
+                    vendor = Vendor(project_id=doc.project_id, name=base_name or f"Vendor #{doc.id}")
+                    db.add(vendor)
+                    db.flush()
+                doc.vendor_id = vendor.id
+
+            offer = db.query(VendorOffer).filter(VendorOffer.document_id == doc.id).first()
             if not offer:
                 offer = VendorOffer(
                     project_id=doc.project_id,
@@ -80,39 +138,21 @@ def execute_document_pipeline(db: Session, document_id: int, job_id: str) -> Dic
                         confidence_score=item["confidence_score"],
                     )
                 )
-        else:
-            db.query(ExtractedParameter).filter(ExtractedParameter.document_id == doc.id).delete()
-            for item in extracted:
-                ep = ExtractedParameter(
-                    project_id=doc.project_id,
-                    document_id=doc.id,
-                    parameter_key=item["parameter_key"],
-                    parameter_name=item["parameter_name"],
-                    value=item["value"],
-                    original_value=item["original_value"],
-                    original_unit=item["original_unit"],
-                    normalized_value=item["normalized_value"],
-                    normalized_unit=item["normalized_unit"],
-                    extraction_method=item["extraction_method"],
-                    confidence_score=item["confidence_score"],
-                    review_status="Needs Review" if item["confidence_score"] < 0.80 else "Pending",
-                )
-                db.add(ep)
-                db.flush()
-                db.add(
-                    ParameterEvidence(
-                        parameter_id=ep.id,
-                        document_id=doc.id,
-                        page_number=item["page_number"],
-                        sheet_name=item.get("sheet_name"),
-                        cell_reference=item.get("cell_reference"),
-                        bbox_json=item.get("bbox_json"),
-                        snippet=item.get("snippet"),
-                    )
-                )
+
+        if len(extracted) == 0:
+            doc.processing_status = "Failed"
+            job.status = "Failed"
+            job.stage = "Extracting engineering parameters"
+            job.error_message = (
+                f"Document '{doc.filename}' was read ({total_chars} chars), but 0 structured engineering parameters matched. "
+                "Verify the document contains labeled pump parameters (e.g. Flow Rate, Head, Pressure, Material)."
+            )
+            job.updated_at = datetime.now(timezone.utc)
+            db.commit()
+            return {"status": "Failed", "error": job.error_message}
 
         # 3. Run deterministic validation
-        job.stage = "Engineering Validation"
+        job.stage = "Validating extracted data"
         db.commit()
         run_deterministic_validation(db, doc.project_id)
 

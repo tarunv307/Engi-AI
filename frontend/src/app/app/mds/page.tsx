@@ -1,7 +1,8 @@
 "use client";
 
 import React, { useCallback, useEffect, useState } from "react";
-import { CheckCircle2, Lock, Plus, Printer, Download } from "lucide-react";
+import Link from "next/link";
+import { CheckCircle2, Lock, Plus, Printer, Download, ArrowRight } from "lucide-react";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -131,6 +132,13 @@ export default function MDSWorkspacePage() {
           <Button variant="outline" onClick={() => window.print()} disabled={items.length === 0}>
             <Printer className="w-4 h-4 mr-1.5" /> PDF
           </Button>
+          {locked && (
+            <Link href="/app/vendors">
+              <Button className="bg-[#2478D4] hover:bg-[#1C62B0] text-white">
+                Compare Vendors <ArrowRight className="w-4 h-4 ml-1.5" />
+              </Button>
+            </Link>
+          )}
         </div>
       </div>
 

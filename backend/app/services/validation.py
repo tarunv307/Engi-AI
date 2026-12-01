@@ -29,9 +29,23 @@ def run_deterministic_validation(
     - Cross-document conflict detection (PDS vs Spec)
     - Duplicate parameter detection
     """
+    from app.models import Document
+
+    source_doc_ids = [
+        d.id
+        for d in db.query(Document)
+        .filter(
+            Document.project_id == project_id,
+            Document.category != "Vendor Technical Offer",
+        )
+        .all()
+    ]
     params = (
         db.query(ExtractedParameter)
-        .filter(ExtractedParameter.project_id == project_id)
+        .filter(
+            ExtractedParameter.project_id == project_id,
+            ExtractedParameter.document_id.in_(source_doc_ids) if source_doc_ids else ExtractedParameter.project_id == project_id,
+        )
         .all()
     )
     rules = (

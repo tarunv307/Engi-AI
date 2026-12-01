@@ -172,3 +172,50 @@ def test_rbac_and_full_pds_to_tbe_workflow():
     assert ai_res.status_code == 200
     assert "retrieved_evidence" in ai_res.json()
     assert "deterministic_validation" in ai_res.json()
+
+
+def test_auto_classification_process_all_and_reports():
+    lead_headers = _auth_headers("lead_test@engiai.io", role="Lead Engineer")
+    proj = client.post(
+        "/api/v1/projects",
+        headers=lead_headers,
+        json={"code": f"PRJ-AUTO-{int(time.time()*1000)}", "name": "Unified Flow Test"},
+    ).json()
+    pid = proj["id"]
+
+    # Upload PDS with category="Auto" (no pre-selection!)
+    pds_bytes = b"Process Data Sheet\nFlow Rate: 120 m3/hr\nDischarge Pressure: 12 bar\n"
+    up_pds = client.post(
+        "/api/v1/documents/upload",
+        headers=lead_headers,
+        data={"project_id": str(pid), "category": "Auto"},
+        files={"file": ("pump_pds.txt", io.BytesIO(pds_bytes), "text/plain")},
+    )
+    assert up_pds.status_code == 200
+    assert up_pds.json()["category"] == "Process Data Sheet"
+
+    # Upload Vendor Offer with category="Auto"
+    vo_bytes = b"Vendor Technical Offer - KSB\nFlow Rate: 120 m3/hr\nDischarge Pressure: 1200 kPa\n"
+    up_vo = client.post(
+        "/api/v1/documents/upload",
+        headers=lead_headers,
+        data={"project_id": str(pid), "category": "Auto"},
+        files={"file": ("ksb_quote.txt", io.BytesIO(vo_bytes), "text/plain")},
+    )
+    assert up_vo.status_code == 200
+    assert up_vo.json()["category"] == "Vendor Technical Offer"
+
+    # One-click Process All Documents
+    proc_all = client.post(f"/api/v1/projects/{pid}/process-all", headers=lead_headers)
+    assert proc_all.status_code == 200
+    assert all(p["extracted_count"] > 0 for p in proc_all.json()["processed"])
+
+    # Project-wide extractions for Unified Engineering Review
+    proj_ext = client.get(f"/api/v1/projects/{pid}/extractions", headers=lead_headers)
+    assert proj_ext.status_code == 200
+    assert len(proj_ext.json()) >= 4
+
+    # Reports Center endpoint
+    rep = client.get(f"/api/v1/projects/{pid}/reports/extracted_data", headers=lead_headers)
+    assert rep.status_code == 200
+    assert len(rep.json()["rows"]) >= 4

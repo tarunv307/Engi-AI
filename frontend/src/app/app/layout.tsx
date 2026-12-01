@@ -6,14 +6,16 @@ import { usePathname, useRouter } from "next/navigation";
 import {
   LayoutDashboard,
   FolderKanban,
-  FileSearch,
-  ShieldAlert,
+  FileUp,
   ClipboardCheck,
   Scale,
+  FileBarChart2,
   Bot,
+  ShieldAlert,
   History,
   LogOut,
   Cpu,
+  ChevronRight,
 } from "lucide-react";
 import { apiFetch, AuthUser, clearAuthSession, getAuthToken, getStoredUser } from "@/lib/api";
 
@@ -23,33 +25,29 @@ interface ProjectItem {
   name: string;
 }
 
-const SECTIONS = [
-  {
-    title: "Workspace",
-    items: [
-      { href: "/app", label: "Overview", icon: LayoutDashboard },
-      { href: "/app/projects", label: "Projects", icon: FolderKanban },
-    ],
-  },
-  {
-    title: "Documents & Intelligence",
-    items: [
-      { href: "/app/documents", label: "Document Review", icon: FileSearch },
-      { href: "/app/validation", label: "Validation Engine", icon: ShieldAlert },
-    ],
-  },
-  {
-    title: "Engineering & Procurement",
-    items: [
-      { href: "/app/mds", label: "MDS Workspace", icon: ClipboardCheck },
-      { href: "/app/vendors", label: "Vendor TBE", icon: Scale },
-      { href: "/app/assistant", label: "AI Assistant", icon: Bot },
-    ],
-  },
-  {
-    title: "Administration",
-    items: [{ href: "/app/audit", label: "Audit Logs", icon: History }],
-  },
+const PRIMARY_NAV = [
+  { href: "/app", label: "Dashboard", icon: LayoutDashboard },
+  { href: "/app/projects", label: "Projects", icon: FolderKanban },
+  { href: "/app/documents", label: "Document Center", icon: FileUp },
+  { href: "/app/review", label: "Engineering Review", icon: ClipboardCheck },
+  { href: "/app/vendors", label: "Vendor Comparison", icon: Scale },
+  { href: "/app/reports", label: "Reports", icon: FileBarChart2 },
+  { href: "/app/assistant", label: "AI Assistant", icon: Bot },
+];
+
+const ADMIN_NAV = [
+  { href: "/app/validation", label: "Validation Rules", icon: ShieldAlert },
+  { href: "/app/audit", label: "Audit Logs", icon: History },
+];
+
+const WORKFLOW_STEPS = [
+  { label: "1. Upload", href: "/app/documents" },
+  { label: "2. Identify", href: "/app/documents" },
+  { label: "3. Process", href: "/app/documents" },
+  { label: "4. Review", href: "/app/review" },
+  { label: "5. Approve MDS", href: "/app/mds" },
+  { label: "6. Compare", href: "/app/vendors" },
+  { label: "7. Report", href: "/app/reports" },
 ];
 
 export default function WorkspaceLayout({ children }: { children: React.ReactNode }) {
@@ -113,35 +111,58 @@ export default function WorkspaceLayout({ children }: { children: React.ReactNod
           </Link>
         </div>
 
-        <nav className="flex-1 p-3 space-y-5 overflow-y-auto">
-          {SECTIONS.map((sec) => (
-            <div key={sec.title} className="space-y-1">
-              <p className="px-3 text-[10px] font-bold uppercase tracking-wider text-[#4B607F]">
-                {sec.title}
-              </p>
-              {sec.items.map((item) => {
-                const Icon = item.icon;
-                const isActive =
-                  item.href === "/app"
-                    ? pathname === "/app"
-                    : pathname.startsWith(item.href);
-                return (
-                  <Link
-                    key={item.href}
-                    href={item.href}
-                    className={`flex items-center gap-2.5 px-3 py-2 rounded-md text-sm font-medium transition-colors ${
-                      isActive
-                        ? "bg-[#E9F3FF] text-[#2478D4] font-semibold"
-                        : "text-[#4B607F] hover:bg-[#F7F9FC] hover:text-[#142B49]"
-                    }`}
-                  >
-                    <Icon className="w-4 h-4 shrink-0" />
-                    <span>{item.label}</span>
-                  </Link>
-                );
-              })}
-            </div>
-          ))}
+        <nav className="flex-1 p-3 space-y-6 overflow-y-auto">
+          <div className="space-y-1">
+            <p className="px-3 text-[10px] font-bold uppercase tracking-wider text-[#4B607F]">
+              Engineering Workflow
+            </p>
+            {PRIMARY_NAV.map((item) => {
+              const Icon = item.icon;
+              const isActive =
+                item.href === "/app"
+                  ? pathname === "/app"
+                  : pathname.startsWith(item.href) ||
+                    (item.href === "/app/review" && pathname.startsWith("/app/mds"));
+              return (
+                <Link
+                  key={item.href}
+                  href={item.href}
+                  className={`flex items-center gap-2.5 px-3 py-2 rounded-md text-sm font-medium transition-colors ${
+                    isActive
+                      ? "bg-[#E9F3FF] text-[#2478D4] font-semibold"
+                      : "text-[#4B607F] hover:bg-[#F7F9FC] hover:text-[#142B49]"
+                  }`}
+                >
+                  <Icon className="w-4 h-4 shrink-0" />
+                  <span>{item.label}</span>
+                </Link>
+              );
+            })}
+          </div>
+
+          <div className="space-y-1">
+            <p className="px-3 text-[10px] font-bold uppercase tracking-wider text-[#4B607F]">
+              Administration
+            </p>
+            {ADMIN_NAV.map((item) => {
+              const Icon = item.icon;
+              const isActive = pathname.startsWith(item.href);
+              return (
+                <Link
+                  key={item.href}
+                  href={item.href}
+                  className={`flex items-center gap-2.5 px-3 py-2 rounded-md text-sm font-medium transition-colors ${
+                    isActive
+                      ? "bg-[#E9F3FF] text-[#2478D4] font-semibold"
+                      : "text-[#4B607F] hover:bg-[#F7F9FC] hover:text-[#142B49]"
+                  }`}
+                >
+                  <Icon className="w-4 h-4 shrink-0" />
+                  <span>{item.label}</span>
+                </Link>
+              );
+            })}
+          </div>
         </nav>
 
         <div className="p-4 border-t border-[#DCE4EE] space-y-2">
@@ -163,11 +184,34 @@ export default function WorkspaceLayout({ children }: { children: React.ReactNod
 
       <div className="flex-1 flex flex-col min-w-0">
         <header className="h-16 bg-white border-b border-[#DCE4EE] px-6 flex items-center justify-between shrink-0 print:hidden">
-          <p className="text-sm font-semibold text-[#142B49]">
-            Centrifugal Pump Engineering &amp; Procurement Workspace
+          <div className="hidden xl:flex items-center gap-1.5 text-xs">
+            {WORKFLOW_STEPS.map((st, idx) => {
+              const active = pathname === st.href;
+              return (
+                <React.Fragment key={st.label}>
+                  <Link
+                    href={st.href}
+                    className={`px-2 py-1 rounded font-medium transition-colors ${
+                      active
+                        ? "bg-[#E9F3FF] text-[#2478D4] font-semibold"
+                        : "text-[#4B607F] hover:text-[#142B49]"
+                    }`}
+                  >
+                    {st.label}
+                  </Link>
+                  {idx < WORKFLOW_STEPS.length - 1 && (
+                    <ChevronRight className="w-3 h-3 text-[#CBD5E1]" />
+                  )}
+                </React.Fragment>
+              );
+            })}
+          </div>
+          <p className="xl:hidden text-sm font-semibold text-[#142B49]">
+            EngiAI Engineering Workspace
           </p>
+
           <div className="flex items-center gap-2">
-            <span className="text-xs text-[#4B607F] font-medium">Active Project:</span>
+            <span className="text-xs text-[#4B607F] font-medium">Project:</span>
             <select
               aria-label="Active Project"
               value={activePid}
