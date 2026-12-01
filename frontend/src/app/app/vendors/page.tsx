@@ -25,7 +25,7 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
-import { apiFetch } from "@/lib/api";
+import { API_V1_URL, apiFetch } from "@/lib/api";
 import { useProjectId } from "@/lib/useProjectId";
 
 interface VendorItem {
@@ -239,9 +239,13 @@ export default function VendorTBEPage() {
           <Button variant="outline" onClick={exportCSV} disabled={results.length === 0}>
             <Download className="w-4 h-4 mr-1.5" /> CSV
           </Button>
-          <Button variant="outline" onClick={() => window.print()} disabled={results.length === 0}>
-            <Printer className="w-4 h-4 mr-1.5" /> PDF Report
-          </Button>
+          <a
+            href={`${API_V1_URL}/projects/${projectId}/reports/tbe/pdf?download=true`}
+          >
+            <Button variant="outline" disabled={results.length === 0}>
+              <Printer className="w-4 h-4 mr-1.5" /> PDF Report
+            </Button>
+          </a>
           {results.length > 0 && (
             <Link href="/app/reports">
               <Button className="bg-[#21865B] hover:bg-[#196A48] text-white">

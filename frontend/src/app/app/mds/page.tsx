@@ -15,7 +15,7 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
-import { apiFetch } from "@/lib/api";
+import { API_V1_URL, apiFetch, getAuthToken } from "@/lib/api";
 import { useProjectId } from "@/lib/useProjectId";
 
 interface MDSItem {
@@ -81,15 +81,13 @@ export default function MDSWorkspacePage() {
     load();
   };
 
-  const exportCSV = () => {
-    const header = "Group,Parameter,Required Value,Unit,Normalized SI,Criticality\n";
-    const rows = items
-      .map(
-        (i) =>
-          `"${i.parameter_group}","${i.parameter_name}","${i.required_value}","${i.unit || ""}","${i.normalized_value ?? ""} ${i.normalized_unit ?? ""}","${i.criticality}"`
-      )
-      .join("\n");
-    const blob = new Blob([header + rows], { type: "text/csv" });
+  const exportCSV = async () => {
+    const token = getAuthToken();
+    const res = await fetch(`${API_V1_URL}/mds/${projectId}/export/csv`, {
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    });
+    if (!res.ok) return;
+    const blob = await res.blob();
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
@@ -129,9 +127,13 @@ export default function MDSWorkspacePage() {
           <Button variant="outline" onClick={exportCSV} disabled={items.length === 0}>
             <Download className="w-4 h-4 mr-1.5" /> Excel/CSV
           </Button>
-          <Button variant="outline" onClick={() => window.print()} disabled={items.length === 0}>
-            <Printer className="w-4 h-4 mr-1.5" /> PDF
-          </Button>
+          <a
+            href={`${API_V1_URL}/projects/${projectId}/reports/mds/pdf?download=true`}
+          >
+            <Button variant="outline" disabled={items.length === 0}>
+              <Printer className="w-4 h-4 mr-1.5" /> PDF
+            </Button>
+          </a>
           {locked && (
             <Link href="/app/vendors">
               <Button className="bg-[#2478D4] hover:bg-[#1C62B0] text-white">

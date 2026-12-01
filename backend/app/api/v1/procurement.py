@@ -391,3 +391,26 @@ def generate_project_report(
         }
 
     raise HTTPException(status_code=400, detail=f"Unknown report type '{report_type}'")
+
+
+@router.get("/projects/{project_id}/reports/{report_type}/pdf")
+def download_project_report_pdf(
+    project_id: int,
+    report_type: str,
+    download: bool = False,
+    db: Session = Depends(get_db),
+):
+    from fastapi.responses import Response
+    from app.services.pdf_reports import generate_engineering_pdf
+
+    try:
+        pdf_bytes = generate_engineering_pdf(db, project_id=project_id, report_type=report_type)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    disposition = "attachment" if download else "inline"
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'{disposition}; filename="engiai-{report_type}-project-{project_id}.pdf"'},
+    )

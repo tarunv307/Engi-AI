@@ -30,10 +30,24 @@ def _auth_headers(email: str, password: str = "TestPass@123", role: str = "Lead 
 
 
 def test_unit_conversions():
-    assert normalize_unit("10", "bar") == (1000.0, "kPa")
-    assert normalize_unit("180", "m3/hr") == (50.0, "L/s")
-    assert normalize_unit("212", "°F") == (100.0, "°C")
-    assert normalize_unit("100", "hp") == (74.57, "kW")
+    assert normalize_unit("10", "bar", parameter_key="discharge_pressure") == (1000.0, "kPa")
+    assert normalize_unit("12", "bar(g)", parameter_key="discharge_pressure") == (1200.0, "kPa(g)")
+    assert normalize_unit("12", "bar(a)", parameter_key="discharge_pressure") == (1200.0, "kPa(a)")
+    assert normalize_unit("1.2", "bar(g)", parameter_key="suction_pressure") == (120.0, "kPa(g)")
+    assert normalize_unit("150", "m³/h", parameter_key="flow_rate") == (41.6667, "L/s")
+    assert normalize_unit("125", "m", parameter_key="differential_head") == (125.0, "m")
+    assert normalize_unit("80", "°C", parameter_key="operating_temperature") == (353.15, "K")
+    assert normalize_unit("0.95", None, parameter_key="specific_gravity") == (0.95, "dimensionless")
+    assert normalize_unit("75", "%", parameter_key="minimum_efficiency") == (75.0, "%")
+    assert normalize_unit("100", "hp", parameter_key="driver_power") == (74.57, "kW")
+
+    # Categorical / identifier / material / quantity fields must NEVER be converted to numbers
+    assert normalize_unit("P-101A", None, parameter_key="equipment_tag") == (None, None)
+    assert normalize_unit("ENGIAI-DEMO-001", None, parameter_key="project") == (None, None)
+    assert normalize_unit("PDS-P-101A-001", None, parameter_key="document_no") == (None, None)
+    assert normalize_unit("ASTM A216 WCB", None, parameter_key="casing_material") == (None, None)
+    assert normalize_unit("SS316", None, parameter_key="impeller_material") == (None, None)
+    assert normalize_unit("1 operating + 1 standby", None, parameter_key="quantity") == (None, None)
 
 
 def test_rbac_and_full_pds_to_tbe_workflow():
@@ -294,3 +308,26 @@ def test_real_uploaded_demo_pdfs_accuracy():
     comp = client.get(f"/api/v1/projects/{pid}/completeness", headers=lead_headers).json()
     assert comp["present_count"] == 20
     assert comp["completeness_pct"] == 100.0
+
+    # Generate MDS and verify 13-column CSV export has no bogus numbers on categorical fields
+    gen = client.post(f"/api/v1/mds/{pid}/generate", headers=lead_headers)
+    assert gen.status_code == 200
+    csv_res = client.get(f"/api/v1/mds/{pid}/export/csv", headers=lead_headers)
+    assert csv_res.status_code == 200
+    csv_text = csv_res.text
+    assert "Group,Parameter,Required Value,Unit,Normalized Value,Normalized Unit,Source Document" in csv_text
+    assert "P-101A,,," in csv_text
+    assert "ASTM A216 WCB,,," in csv_text
+    assert "41.6667,L/s" in csv_text
+
+    # Generate and verify PDFs open cleanly with pymupdf
+    import pymupdf
+    for rtype in ("mds", "extracted_data", "validation", "complete"):
+        pdf_res = client.get(f"/api/v1/projects/{pid}/reports/{rtype}/pdf")
+        assert pdf_res.status_code == 200
+        assert pdf_res.headers["content-type"] == "application/pdf"
+        assert pdf_res.content.startswith(b"%PDF-")
+        pdf_doc = pymupdf.open(stream=pdf_res.content, filetype="pdf")
+        assert len(pdf_doc) >= 2
+        assert "Page 1 of" in pdf_doc[0].get_text()
+        pdf_doc.close()

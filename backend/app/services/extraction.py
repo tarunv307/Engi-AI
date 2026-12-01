@@ -9,7 +9,7 @@ import pymupdf
 from docx import Document as DocxDocument
 
 from app.core.config import get_settings
-from app.services.units import normalize_unit, parse_numeric
+from app.services.units import TEXT_ONLY_KEYS, normalize_unit, parse_numeric
 
 # Canonical mapping from raw document labels -> (parameter_key, display_name)
 CANONICAL_FIELD_MAP: Dict[str, Tuple[str, str]] = {
@@ -89,10 +89,14 @@ def _is_dash(val: Optional[str]) -> bool:
 
 
 def _split_value_unit_notes(
-    raw_val: str, raw_unit: Optional[str] = None, raw_notes: Optional[str] = None
+    raw_val: str,
+    raw_unit: Optional[str] = None,
+    raw_notes: Optional[str] = None,
+    parameter_key: Optional[str] = None,
 ) -> Tuple[str, Optional[float], Optional[str], Optional[str]]:
     """
     Cleanly separate value, numeric_value, unit, and explanatory notes.
+    Preserves categorical, identifier, material, quantity, and electrical values as text.
     """
     val_clean = _clean_text(raw_val)
     unit_clean = _clean_text(raw_unit) if raw_unit and not _is_dash(raw_unit) else None
@@ -100,6 +104,9 @@ def _split_value_unit_notes(
 
     if not val_clean or _is_dash(raw_val):
         return "Not stated", None, unit_clean, notes_clean
+
+    if parameter_key and parameter_key.lower() in TEXT_ONLY_KEYS:
+        return val_clean, None, unit_clean, notes_clean
 
     # Check if raw_val embeds number + unit (e.g. "150 m³/h", "12 bar(g)", "75%", "5.5 m")
     m = UNIT_SPLIT_RE.match(val_clean)
@@ -435,8 +442,10 @@ def extract_structured_parameters(
                     else:
                         raw_notes = col2
 
-                val, num_val, unit, notes = _split_value_unit_notes(col1, raw_unit, raw_notes)
-                norm_val, norm_unit = normalize_unit(val, unit)
+                val, num_val, unit, notes = _split_value_unit_notes(
+                    col1, raw_unit, raw_notes, parameter_key=p_key
+                )
+                norm_val, norm_unit = normalize_unit(val, unit, parameter_key=p_key)
                 conf = _compute_confidence("table", in_canon, val, num_val, unit)
 
                 snippet_parts = [c for c in cells if c and not _is_dash(c)]
@@ -486,8 +495,8 @@ def extract_structured_parameters(
                     in_canon = False
                 if not p_key or p_key in seen_keys:
                     continue
-                val, num_val, unit, notes = _split_value_unit_notes(raw_rhs)
-                norm_val, norm_unit = normalize_unit(val, unit)
+                val, num_val, unit, notes = _split_value_unit_notes(raw_rhs, parameter_key=p_key)
+                norm_val, norm_unit = normalize_unit(val, unit, parameter_key=p_key)
                 conf = _compute_confidence("text", in_canon, val, num_val, unit)
                 seen_keys.add(p_key)
                 results.append(

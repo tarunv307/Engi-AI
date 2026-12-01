@@ -317,7 +317,7 @@ def save_mds_items(
         db.query(MDSItem).filter(MDSItem.mds_version_id == active.id).delete()
 
     for item in items:
-        norm_val, norm_unit = normalize_unit(item.required_value, item.unit)
+        norm_val, norm_unit = normalize_unit(item.required_value, item.unit, parameter_key=item.parameter_key)
         db.add(
             MDSItem(
                 mds_version_id=active.id,
@@ -338,6 +338,76 @@ def save_mds_items(
         )
     db.commit()
     return {"mds_version_id": active.id, "version_number": active.version_number}
+
+
+@router.get("/mds/{project_id}/export/csv")
+def export_mds_csv(
+    project_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    import csv
+    import io
+    from fastapi.responses import StreamingResponse
+    from app.models import Document
+
+    ver = (
+        db.query(MDSVersion)
+        .filter(MDSVersion.project_id == project_id)
+        .order_by(MDSVersion.version_number.desc())
+        .first()
+    )
+    if not ver:
+        raise HTTPException(status_code=404, detail="No MDS version found")
+
+    items = db.query(MDSItem).filter(MDSItem.mds_version_id == ver.id).all()
+    docs = {d.id: d.filename for d in db.query(Document).filter(Document.project_id == project_id).all()}
+    ext_params = db.query(ExtractedParameter).filter(ExtractedParameter.project_id == project_id).all()
+    ext_by_key = {p.parameter_key: p for p in ext_params}
+
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow([
+        "Group",
+        "Parameter",
+        "Required Value",
+        "Unit",
+        "Normalized Value",
+        "Normalized Unit",
+        "Source Document",
+        "Source Page",
+        "Source Evidence",
+        "Confidence",
+        "Criticality",
+        "Review Status",
+        "Engineer Remarks",
+    ])
+    for i in items:
+        ep = ext_by_key.get(i.parameter_key)
+        ev = db.query(ParameterEvidence).filter(ParameterEvidence.parameter_id == ep.id).first() if ep else None
+        norm_val, norm_unit = normalize_unit(i.required_value, i.unit, parameter_key=i.parameter_key)
+        writer.writerow([
+            i.parameter_group,
+            i.parameter_name,
+            i.required_value,
+            i.unit or "",
+            norm_val if norm_val is not None else "",
+            norm_unit or "",
+            docs.get(i.source_document_id, "") if i.source_document_id else "",
+            i.source_page or "",
+            ev.snippet if ev and ev.snippet else "",
+            f"{int(ep.confidence_score * 100)}%" if ep else "",
+            i.criticality,
+            "Approved" if i.approved else (ep.review_status if ep else "Draft"),
+            i.engineer_comment or (ep.notes if ep and ep.notes else ""),
+        ])
+
+    buf.seek(0)
+    return StreamingResponse(
+        iter([buf.getvalue()]),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="engiai-mds-project-{project_id}.csv"'},
+    )
 
 
 @router.post("/mds/{project_id}/approve")

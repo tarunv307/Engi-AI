@@ -1,9 +1,10 @@
 "use client";
 
 import React, { useEffect, useState } from "react";
-import { Download, Printer, FileBarChart2 } from "lucide-react";
+import { Download, Eye, FileBarChart2, RefreshCw } from "lucide-react";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
+import { Badge } from "@/components/ui/badge";
 import {
   Table,
   TableBody,
@@ -12,31 +13,33 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
-import { apiFetch } from "@/lib/api";
+import { API_V1_URL, apiFetch, getAuthToken } from "@/lib/api";
 import { useProjectId } from "@/lib/useProjectId";
 
 const REPORT_TYPES = [
-  { id: "extracted_data", label: "Extracted Engineering Data" },
-  { id: "validation", label: "Validation Report" },
-  { id: "mds", label: "Mechanical Data Sheet (MDS)" },
-  { id: "vendor_comparison", label: "Vendor Comparison Report" },
-  { id: "tbe", label: "Technical Bid Evaluation (TBE)" },
-  { id: "deviations", label: "Deviation Register" },
-  { id: "clarifications", label: "Vendor Clarification Questions" },
+  { id: "mds", label: "Mechanical Data Sheet (MDS)", orientation: "Portrait" },
+  { id: "extracted_data", label: "Engineering Document Extraction Report", orientation: "Portrait" },
+  { id: "validation", label: "Engineering Validation Report", orientation: "Portrait" },
+  { id: "tbe", label: "Vendor Technical Bid Evaluation (TBE)", orientation: "Landscape" },
+  { id: "deviations", label: "Vendor Deviation Register", orientation: "Portrait" },
+  { id: "clarifications", label: "Vendor Clarification Report", orientation: "Portrait" },
+  { id: "complete", label: "Complete Project Engineering Report", orientation: "Landscape" },
 ];
 
 export default function ReportsCenterPage() {
   const projectId = useProjectId();
-  const [selectedType, setSelectedType] = useState("tbe");
+  const [selectedType, setSelectedType] = useState("mds");
   const [report, setReport] = useState<{
     title: string;
     rows: Array<Record<string, string>>;
   } | null>(null);
+  const [reloadTick, setReloadTick] = useState(0);
 
   useEffect(() => {
     let active = true;
+    const queryType = selectedType === "complete" ? "tbe" : selectedType;
     apiFetch<{ title: string; rows: Array<Record<string, string>> }>(
-      `/projects/${projectId}/reports/${selectedType}`
+      `/projects/${projectId}/reports/${queryType}`
     )
       .then((res) => {
         if (active) setReport(res);
@@ -47,9 +50,24 @@ export default function ReportsCenterPage() {
     return () => {
       active = false;
     };
-  }, [projectId, selectedType]);
+  }, [projectId, selectedType, reloadTick]);
 
-  const downloadCSV = () => {
+  const downloadCSV = async () => {
+    if (selectedType === "mds") {
+      const token = getAuthToken();
+      const res = await fetch(`${API_V1_URL}/mds/${projectId}/export/csv`, {
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+      });
+      if (!res.ok) return;
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `engiai-mds-project-${projectId}.csv`;
+      a.click();
+      URL.revokeObjectURL(url);
+      return;
+    }
     if (!report || report.rows.length === 0) return;
     const cols = Object.keys(report.rows[0]);
     const header = cols.map((c) => `"${c}"`).join(",") + "\n";
@@ -80,62 +98,107 @@ export default function ReportsCenterPage() {
 
   return (
     <div className="space-y-6">
-      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 print:hidden">
+      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
         <div>
-          <h1 className="text-2xl font-bold text-[#142B49]">Reports Center</h1>
+          <h1 className="text-2xl font-bold text-[#142B49]">
+            Engineering Reports Center
+          </h1>
           <p className="text-sm text-[#4B607F]">
-            Generate, preview, and export all engineering &amp; procurement reports in one place.
+            Generate, preview, and download formal engineering PDF reports with cover pages, document control, and full traceability.
           </p>
         </div>
 
-        <div className="flex items-center gap-2">
-          <Button
-            variant="outline"
-            onClick={downloadCSV}
-            disabled={!report || report.rows.length === 0}
-          >
-            <Download className="w-4 h-4 mr-1.5" /> Excel / CSV
+        <div className="flex flex-wrap items-center gap-2">
+          <Button variant="outline" onClick={() => setReloadTick((t) => t + 1)}>
+            <RefreshCw className="w-4 h-4 mr-1.5" /> Regenerate
           </Button>
-          <Button
-            variant="outline"
-            onClick={downloadJSON}
-            disabled={!report}
-          >
+          <Button variant="outline" onClick={downloadCSV}>
+            <Download className="w-4 h-4 mr-1.5" /> CSV / Excel
+          </Button>
+          <Button variant="outline" onClick={downloadJSON} disabled={!report}>
             <Download className="w-4 h-4 mr-1.5" /> JSON
           </Button>
-          <Button
-            onClick={() => window.print()}
-            disabled={!report || report.rows.length === 0}
-            className="bg-[#2478D4] hover:bg-[#1C62B0] text-white"
+          <a
+            href={`${API_V1_URL}/projects/${projectId}/reports/${selectedType}/pdf`}
+            target="_blank"
+            rel="noopener noreferrer"
           >
-            <Printer className="w-4 h-4 mr-1.5" /> Print / PDF
-          </Button>
+            <Button variant="outline">
+              <Eye className="w-4 h-4 mr-1.5" /> Preview PDF
+            </Button>
+          </a>
+          <a href={`${API_V1_URL}/projects/${projectId}/reports/${selectedType}/pdf?download=true`}>
+            <Button className="bg-[#2478D4] hover:bg-[#1C62B0] text-white">
+              <Download className="w-4 h-4 mr-1.5" /> Download PDF
+            </Button>
+          </a>
         </div>
       </div>
 
-      {/* Report Selector Pills */}
-      <div className="flex flex-wrap gap-2 print:hidden">
-        {REPORT_TYPES.map((rt) => (
-          <button
-            key={rt.id}
-            type="button"
-            onClick={() => setSelectedType(rt.id)}
-            className={`px-3 py-1.5 rounded-md text-xs font-semibold border transition-colors ${
-              selectedType === rt.id
-                ? "bg-[#2478D4] text-white border-[#2478D4]"
-                : "bg-white text-[#4B607F] border-[#DCE4EE] hover:text-[#142B49]"
-            }`}
-          >
-            {rt.label}
-          </button>
-        ))}
-      </div>
+      {/* Report Catalog */}
+      <Card className="bg-white border-[#DCE4EE]">
+        <CardHeader>
+          <CardTitle className="text-base font-semibold">Available Engineering Reports</CardTitle>
+        </CardHeader>
+        <CardContent>
+          <Table>
+            <TableHeader>
+              <TableRow>
+                <TableHead>Report Name</TableHead>
+                <TableHead>Document No.</TableHead>
+                <TableHead>Layout</TableHead>
+                <TableHead className="text-right">Actions</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {REPORT_TYPES.map((rt) => (
+                <TableRow
+                  key={rt.id}
+                  onClick={() => setSelectedType(rt.id)}
+                  className={`cursor-pointer ${
+                    selectedType === rt.id ? "bg-[#E9F3FF]/70" : "hover:bg-[#F7F9FC]"
+                  }`}
+                >
+                  <TableCell className="font-medium text-xs text-[#142B49]">
+                    {rt.label}
+                  </TableCell>
+                  <TableCell className="font-mono text-xs text-[#4B607F]">
+                    ENGIAI-PRJ{projectId}-{rt.id.toUpperCase()}-001
+                  </TableCell>
+                  <TableCell>
+                    <Badge variant="outline" className="text-[10px]">
+                      {rt.orientation}
+                    </Badge>
+                  </TableCell>
+                  <TableCell className="text-right space-x-2" onClick={(e) => e.stopPropagation()}>
+                    <a
+                      href={`${API_V1_URL}/projects/${projectId}/reports/${rt.id}/pdf`}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="text-xs font-semibold text-[#2478D4] hover:underline"
+                    >
+                      Preview PDF
+                    </a>
+                    <a
+                      href={`${API_V1_URL}/projects/${projectId}/reports/${rt.id}/pdf?download=true`}
+                      className="text-xs font-semibold text-[#21865B] hover:underline"
+                    >
+                      Download
+                    </a>
+                  </TableCell>
+                </TableRow>
+              ))}
+            </TableBody>
+          </Table>
+        </CardContent>
+      </Card>
 
+      {/* Live Data Preview */}
       <Card className="bg-white border-[#DCE4EE]">
         <CardHeader>
           <CardTitle className="text-base font-semibold flex items-center gap-2">
             <FileBarChart2 className="w-4 h-4 text-[#2478D4]" />
-            {report?.title || "Report Preview"}
+            {report?.title || "Report Data Preview"}
           </CardTitle>
         </CardHeader>
         <CardContent>
