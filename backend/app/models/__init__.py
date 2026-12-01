@@ -366,6 +366,11 @@ class ClarificationQuestion(Base):
     suggested_question = Column(Text, nullable=False)
     review_status = Column(String(40), nullable=False, default="Draft")  # Draft, Reviewed, Sent, Responded, Resolved, Not Applicable
     not_applicable_reason = Column(Text, nullable=True)
+    latest_tbe_status = Column(String(40), nullable=True)
+    resolved_by_id = Column(Integer, ForeignKey("users.id"), nullable=True)
+    resolved_by_email = Column(String(255), nullable=True)
+    resolved_at = Column(DateTime, nullable=True)
+    resolution_explanation = Column(Text, nullable=True)
     created_at = Column(DateTime, default=utc_now)
 
 

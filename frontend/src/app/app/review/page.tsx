@@ -25,7 +25,7 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
-import { API_V1_URL, apiFetch } from "@/lib/api";
+import { apiFetch, openAuthenticatedBlob } from "@/lib/api";
 import { useProjectId } from "@/lib/useProjectId";
 
 interface ProjectExtraction {
@@ -443,14 +443,13 @@ export default function UnifiedEngineeringReviewPage() {
               Exact Source Evidence
             </CardTitle>
             {selected && (
-              <a
-                href={`${API_V1_URL}/documents/${selected.document_id}/file`}
-                target="_blank"
-                rel="noopener noreferrer"
+              <button
+                type="button"
+                onClick={() => openAuthenticatedBlob(`/documents/${selected.document_id}/file`)}
                 className="inline-flex items-center gap-1 text-xs font-semibold text-[#2478D4] hover:underline"
               >
                 Open File <ExternalLink className="w-3 h-3" />
-              </a>
+              </button>
             )}
           </CardHeader>
           <CardContent className="space-y-3">

@@ -4,7 +4,7 @@ from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
-from app.core.security import get_current_user, require_roles
+from app.core.security import get_current_user, require_roles, verify_project_access
 from app.models import (
     AuditEvent,
     ClarificationQuestion,
@@ -43,23 +43,34 @@ def get_dashboard_metrics(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    active_projects = db.query(Project).filter(Project.status == "Active").count()
-    uploaded_documents = db.query(Document).count()
-    pending_jobs = db.query(ProcessingJob).filter(ProcessingJob.status.in_(["Queued", "Running"])).count()
-    failed_jobs = db.query(ProcessingJob).filter(ProcessingJob.status == "Failed").count()
-    extracted_parameters = db.query(ExtractedParameter).count()
-    missing_parameters = db.query(ValidationIssue).filter(ValidationIssue.severity == "Missing", ValidationIssue.overridden.is_(False)).count()
-    conflicting_parameters = db.query(ValidationIssue).filter(ValidationIssue.severity == "Conflict", ValidationIssue.overridden.is_(False)).count()
-    pending_reviews = db.query(ExtractedParameter).filter(ExtractedParameter.review_status.in_(["Pending", "Needs Review"])).count()
-    approved_mds = db.query(MDSVersion).filter(MDSVersion.status.in_(["Approved", "Locked"])).count()
-    active_comparisons = db.query(ComparisonRun).count()
-    deviations = db.query(DeviationRegister).count()
-    pending_clarifications = db.query(ClarificationQuestion).filter(ClarificationQuestion.review_status == "Pending").count()
+    org_proj_q = db.query(Project.id)
+    if current_user.organization_id is not None:
+        org_proj_q = org_proj_q.filter(Project.organization_id == current_user.organization_id)
+    org_project_ids = [r[0] for r in org_proj_q.all()] or [-1]
 
-    recent_events = db.query(AuditEvent).order_by(AuditEvent.created_at.desc()).limit(10).all()
+    active_projects = db.query(Project).filter(Project.id.in_(org_project_ids), Project.status == "Active").count()
+    uploaded_documents = db.query(Document).filter(Document.project_id.in_(org_project_ids)).count()
+    pending_jobs = db.query(ProcessingJob).filter(ProcessingJob.project_id.in_(org_project_ids), ProcessingJob.status.in_(["Queued", "Running"])).count()
+    failed_jobs = db.query(ProcessingJob).filter(ProcessingJob.project_id.in_(org_project_ids), ProcessingJob.status == "Failed").count()
+    extracted_parameters = db.query(ExtractedParameter).filter(ExtractedParameter.project_id.in_(org_project_ids)).count()
+    missing_parameters = db.query(ValidationIssue).filter(ValidationIssue.project_id.in_(org_project_ids), ValidationIssue.severity == "Missing", ValidationIssue.overridden.is_(False)).count()
+    conflicting_parameters = db.query(ValidationIssue).filter(ValidationIssue.project_id.in_(org_project_ids), ValidationIssue.severity == "Conflict", ValidationIssue.overridden.is_(False)).count()
+    pending_reviews = db.query(ExtractedParameter).filter(ExtractedParameter.project_id.in_(org_project_ids), ExtractedParameter.review_status.in_(["Pending", "Needs Review"])).count()
+    approved_mds = db.query(MDSVersion).filter(MDSVersion.project_id.in_(org_project_ids), MDSVersion.status.in_(["Approved", "Locked"])).count()
+    active_comparisons = db.query(ComparisonRun).filter(ComparisonRun.project_id.in_(org_project_ids)).count()
+    deviations = db.query(DeviationRegister).filter(DeviationRegister.project_id.in_(org_project_ids)).count()
+    pending_clarifications = db.query(ClarificationQuestion).filter(ClarificationQuestion.project_id.in_(org_project_ids), ClarificationQuestion.review_status == "Pending").count()
+
+    recent_events = (
+        db.query(AuditEvent)
+        .filter((AuditEvent.project_id.in_(org_project_ids)) | (AuditEvent.actor_id == current_user.id))
+        .order_by(AuditEvent.created_at.desc())
+        .limit(10)
+        .all()
+    )
 
     validation_distribution = [
-        {"name": "Valid", "value": db.query(ExtractedParameter).filter(ExtractedParameter.validation_status == "Valid").count()},
+        {"name": "Valid", "value": db.query(ExtractedParameter).filter(ExtractedParameter.project_id.in_(org_project_ids), ExtractedParameter.validation_status == "Valid").count()},
         {"name": "Conflict", "value": conflicting_parameters},
         {"name": "Missing", "value": missing_parameters},
         {"name": "Needs Review", "value": pending_reviews},
@@ -100,7 +111,10 @@ def list_projects(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    projects = db.query(Project).order_by(Project.created_at.desc()).all()
+    q = db.query(Project)
+    if current_user.organization_id is not None:
+        q = q.filter(Project.organization_id == current_user.organization_id)
+    projects = q.order_by(Project.created_at.desc()).all()
     return [
         {
             "id": p.id,
@@ -159,6 +173,7 @@ def add_equipment(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
+    verify_project_access(db, project_id, current_user)
     eq = Equipment(
         project_id=project_id,
         tag=payload.tag,
@@ -180,7 +195,11 @@ def list_audit_events(
 ):
     q = db.query(AuditEvent)
     if project_id:
+        verify_project_access(db, project_id, current_user)
         q = q.filter(AuditEvent.project_id == project_id)
+    elif current_user.organization_id is not None:
+        org_pids = [r[0] for r in db.query(Project.id).filter(Project.organization_id == current_user.organization_id).all()] or [-1]
+        q = q.filter((AuditEvent.project_id.in_(org_pids)) | (AuditEvent.actor_id == current_user.id))
     events = q.order_by(AuditEvent.created_at.desc()).limit(50).all()
     return [
         {

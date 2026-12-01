@@ -81,3 +81,22 @@ def require_roles(allowed_roles: List[str]):
         return current_user
 
     return _checker
+
+
+def verify_project_access(db: Session, project_id: int, current_user: User):
+    """Enforce project existence and organization-level tenant isolation."""
+    from app.models import Project
+
+    project = db.query(Project).filter(Project.id == project_id).first()
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found")
+    if (
+        current_user.organization_id is not None
+        and project.organization_id is not None
+        and project.organization_id != current_user.organization_id
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access denied: project belongs to another organization",
+        )
+    return project

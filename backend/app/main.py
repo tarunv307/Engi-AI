@@ -3,7 +3,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.v1 import auth, documents, engineering, procurement, projects
 from app.core.config import get_settings
-from app.core.database import Base, SessionLocal, engine
+from app.core.database import Base, SessionLocal, check_database_health, engine
 from app.core.security import hash_password
 from app.models import EngineeringRule, MDSTemplate, Organization, Project, Role, User
 
@@ -101,9 +101,20 @@ def seed_initial_data():
         db.close()
 
 
-seed_initial_data()
+if settings.ENABLE_DEMO_SEED:
+    seed_initial_data()
 
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "service": "EngiAI 3.0"}
+    db_health = check_database_health()
+    api_key = (settings.OPENAI_API_KEY or "").strip()
+    openai_configured = bool(api_key and not api_key.startswith("sk-your-"))
+    return {
+        "status": "ok" if db_health["status"] == "ok" else "degraded",
+        "service": "EngiAI 3.0",
+        "environment": settings.ENVIRONMENT,
+        "database": db_health,
+        "openai_configured": openai_configured,
+        "openai_model": settings.OPENAI_MODEL,
+    }

@@ -25,7 +25,7 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
-import { API_V1_URL, apiFetch } from "@/lib/api";
+import { apiFetch, openAuthenticatedBlob } from "@/lib/api";
 import { useProjectId } from "@/lib/useProjectId";
 
 interface VendorItem {
@@ -221,14 +221,25 @@ export default function VendorTBEPage() {
     suggested_question?: string
   ) => {
     let not_applicable_reason: string | undefined;
+    let resolution_explanation: string | undefined;
     if (review_status === "Not Applicable") {
       const reason = window.prompt("Provide engineering explanation for marking Not Applicable:");
       if (!reason) return;
       not_applicable_reason = reason;
     }
+    if (review_status === "Resolved") {
+      const reason = window.prompt("Provide explicit engineering resolution explanation:");
+      if (!reason) return;
+      resolution_explanation = reason;
+    }
     await apiFetch(`/clarifications/${id}`, {
       method: "PATCH",
-      body: JSON.stringify({ review_status, suggested_question, not_applicable_reason }),
+      body: JSON.stringify({
+        review_status,
+        suggested_question,
+        not_applicable_reason,
+        resolution_explanation,
+      }),
     });
     await loadAll();
   };
@@ -312,11 +323,18 @@ export default function VendorTBEPage() {
           <Button variant="outline" onClick={exportCSV} disabled={results.length === 0}>
             <Download className="w-4 h-4 mr-1.5" /> CSV
           </Button>
-          <a href={`${API_V1_URL}/projects/${projectId}/reports/tbe/pdf?download=true`}>
-            <Button variant="outline" disabled={results.length === 0}>
-              <Printer className="w-4 h-4 mr-1.5" /> PDF Report
-            </Button>
-          </a>
+          <Button
+            variant="outline"
+            disabled={results.length === 0}
+            onClick={() =>
+              openAuthenticatedBlob(
+                `/projects/${projectId}/reports/tbe/pdf?download=true`,
+                `engiai-tbe-project-${projectId}.pdf`
+              )
+            }
+          >
+            <Printer className="w-4 h-4 mr-1.5" /> PDF Report
+          </Button>
           {results.length > 0 && (
             <Link href="/app/reports">
               <Button className="bg-[#21865B] hover:bg-[#196A48] text-white">

@@ -13,7 +13,7 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
-import { API_V1_URL, apiFetch, getAuthToken } from "@/lib/api";
+import { API_V1_URL, apiFetch, getAuthToken, openAuthenticatedBlob } from "@/lib/api";
 import { useProjectId } from "@/lib/useProjectId";
 
 const REPORT_TYPES = [
@@ -34,12 +34,21 @@ export default function ReportsCenterPage() {
     rows: Array<Record<string, string>>;
   } | null>(null);
   const [reloadTick, setReloadTick] = useState(0);
+  const [projectCode, setProjectCode] = useState<string>(`PRJ${projectId}`);
+
+  useEffect(() => {
+    apiFetch<Array<{ id: number; code: string }>>("/projects")
+      .then((list) => {
+        const match = list.find((p) => String(p.id) === String(projectId));
+        if (match?.code) setProjectCode(match.code);
+      })
+      .catch(() => {});
+  }, [projectId]);
 
   useEffect(() => {
     let active = true;
-    const queryType = selectedType === "complete" ? "tbe" : selectedType;
     apiFetch<{ title: string; rows: Array<Record<string, string>> }>(
-      `/projects/${projectId}/reports/${queryType}`
+      `/projects/${projectId}/reports/${selectedType}`
     )
       .then((res) => {
         if (active) setReport(res);
@@ -118,20 +127,23 @@ export default function ReportsCenterPage() {
           <Button variant="outline" onClick={downloadJSON} disabled={!report}>
             <Download className="w-4 h-4 mr-1.5" /> JSON
           </Button>
-          <a
-            href={`${API_V1_URL}/projects/${projectId}/reports/${selectedType}/pdf`}
-            target="_blank"
-            rel="noopener noreferrer"
+          <Button
+            variant="outline"
+            onClick={() => openAuthenticatedBlob(`/projects/${projectId}/reports/${selectedType}/pdf`)}
           >
-            <Button variant="outline">
-              <Eye className="w-4 h-4 mr-1.5" /> Preview PDF
-            </Button>
-          </a>
-          <a href={`${API_V1_URL}/projects/${projectId}/reports/${selectedType}/pdf?download=true`}>
-            <Button className="bg-[#2478D4] hover:bg-[#1C62B0] text-white">
-              <Download className="w-4 h-4 mr-1.5" /> Download PDF
-            </Button>
-          </a>
+            <Eye className="w-4 h-4 mr-1.5" /> Preview PDF
+          </Button>
+          <Button
+            className="bg-[#2478D4] hover:bg-[#1C62B0] text-white"
+            onClick={() =>
+              openAuthenticatedBlob(
+                `/projects/${projectId}/reports/${selectedType}/pdf?download=true`,
+                `engiai-${selectedType}-project-${projectId}.pdf`
+              )
+            }
+          >
+            <Download className="w-4 h-4 mr-1.5" /> Download PDF
+          </Button>
         </div>
       </div>
 
@@ -163,7 +175,7 @@ export default function ReportsCenterPage() {
                     {rt.label}
                   </TableCell>
                   <TableCell className="font-mono text-xs text-[#4B607F]">
-                    ENGIAI-PRJ{projectId}-{rt.id.toUpperCase()}-001
+                    ENGIAI-{projectCode}-{rt.id.toUpperCase()}-001
                   </TableCell>
                   <TableCell>
                     <Badge variant="outline" className="text-[10px]">
@@ -171,20 +183,25 @@ export default function ReportsCenterPage() {
                     </Badge>
                   </TableCell>
                   <TableCell className="text-right space-x-2" onClick={(e) => e.stopPropagation()}>
-                    <a
-                      href={`${API_V1_URL}/projects/${projectId}/reports/${rt.id}/pdf`}
-                      target="_blank"
-                      rel="noopener noreferrer"
+                    <button
+                      type="button"
+                      onClick={() => openAuthenticatedBlob(`/projects/${projectId}/reports/${rt.id}/pdf`)}
                       className="text-xs font-semibold text-[#2478D4] hover:underline"
                     >
                       Preview PDF
-                    </a>
-                    <a
-                      href={`${API_V1_URL}/projects/${projectId}/reports/${rt.id}/pdf?download=true`}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        openAuthenticatedBlob(
+                          `/projects/${projectId}/reports/${rt.id}/pdf?download=true`,
+                          `engiai-${rt.id}-project-${projectId}.pdf`
+                        )
+                      }
                       className="text-xs font-semibold text-[#21865B] hover:underline"
                     >
                       Download
-                    </a>
+                    </button>
                   </TableCell>
                 </TableRow>
               ))}

@@ -13,6 +13,10 @@ client = TestClient(app)
 
 
 def _auth_headers(email: str, password: str = "TestPass@123", role: str = "Lead Engineer"):
+    if role == "Lead Engineer":
+        login = client.post("/api/v1/auth/login", json={"email": "lead@engiai.io", "password": os.environ.get("ENGIAI_DEMO_PASS", "EngiAI@2026")})
+        assert login.status_code == 200
+        return {"Authorization": f"Bearer {login.json()['access_token']}"}
     reg = client.post(
         "/api/v1/auth/register",
         json={
@@ -20,6 +24,7 @@ def _auth_headers(email: str, password: str = "TestPass@123", role: str = "Lead 
             "full_name": "Test Engineer",
             "password": password,
             "role_name": role,
+            "organization_name": "EngiAI Demo Engineering",
         },
     )
     if reg.status_code == 201:
@@ -323,7 +328,7 @@ def test_real_uploaded_demo_pdfs_accuracy():
     # Generate and verify PDFs open cleanly with pymupdf
     import pymupdf
     for rtype in ("mds", "extracted_data", "validation", "complete"):
-        pdf_res = client.get(f"/api/v1/projects/{pid}/reports/{rtype}/pdf")
+        pdf_res = client.get(f"/api/v1/projects/{pid}/reports/{rtype}/pdf", headers=lead_headers)
         assert pdf_res.status_code == 200
         assert pdf_res.headers["content-type"] == "application/pdf"
         assert pdf_res.content.startswith(b"%PDF-")
@@ -373,7 +378,7 @@ def test_real_uploaded_demo_pdfs_accuracy():
     assert not any(c["vendor_name"] == "Vendor A" and c["parameter_name"] == "Minimum Efficiency" for c in clars)
 
     # TBE PDF opens cleanly and shows PENDING ENGINEERING APPROVAL while pending reviews exist
-    tbe_pdf = client.get(f"/api/v1/projects/{pid}/reports/tbe/pdf")
+    tbe_pdf = client.get(f"/api/v1/projects/{pid}/reports/tbe/pdf", headers=lead_headers)
     assert tbe_pdf.status_code == 200
     assert tbe_pdf.content.startswith(b"%PDF-")
     tbe_doc = pymupdf.open(stream=tbe_pdf.content, filetype="pdf")
@@ -412,3 +417,168 @@ def test_pressure_basis_not_silently_mixed():
     status, _, _, explanation = evaluate_vendor_parameter(mds, vp_abs)
     assert status == "Deviating"
     assert "basis mismatch" in explanation.lower()
+
+
+def test_security_hardening_and_health():
+    # 1. Health endpoint includes database status
+    health = client.get("/health")
+    assert health.status_code == 200
+    assert health.json()["database"]["status"] == "ok"
+
+    # 2. Privileged self-registration is blocked
+    for bad_role in ("Administrator", "Lead Engineer"):
+        res = client.post(
+            "/api/v1/auth/register",
+            json={
+                "email": f"sec_{bad_role.lower().replace(' ', '_')}_{int(time.time()*1000)}@engiai.io",
+                "full_name": "Blocked User",
+                "password": "StrongPass@123",
+                "role_name": bad_role,
+            },
+        )
+        assert res.status_code == 403
+
+    # 3. Unauthenticated file and PDF endpoints are blocked
+    assert client.get("/api/v1/documents/1/file").status_code == 401
+    assert client.get("/api/v1/projects/1/reports/mds/pdf").status_code == 401
+
+    # 4. Cross-organization project access is blocked
+    other_org_headers = _auth_headers(
+        f"other_org_{int(time.time()*1000)}@other.io",
+        role="Mechanical Engineer",
+    )
+    # Register explicitly in another org
+    other_reg = client.post(
+        "/api/v1/auth/register",
+        json={
+            "email": f"isolated_{int(time.time()*1000)}@other.io",
+            "full_name": "Other Org Engineer",
+            "password": "StrongPass@123",
+            "role_name": "Mechanical Engineer",
+            "organization_name": f"Isolated Org {int(time.time()*1000)}",
+        },
+    )
+    assert other_reg.status_code == 201
+    isolated_headers = {"Authorization": f"Bearer {other_reg.json()['access_token']}"}
+    assert client.get("/api/v1/projects/1/vendors", headers=isolated_headers).status_code == 403
+    assert client.get("/api/v1/projects/1/documents", headers=isolated_headers).status_code == 403
+    assert client.get("/api/v1/mds/1", headers=isolated_headers).status_code == 403
+    assert client.get("/api/v1/mds/1/export/csv", headers=isolated_headers).status_code == 403
+    assert client.get("/api/v1/comparisons/1/latest", headers=isolated_headers).status_code == 403
+    assert client.get("/api/v1/projects/1/clarifications", headers=isolated_headers).status_code == 403
+    assert client.get("/api/v1/projects/1/reports/mds/pdf", headers=isolated_headers).status_code == 403
+
+    # 5. Logout works and records audit event
+    assert client.post("/api/v1/auth/logout", headers=isolated_headers).status_code == 200
+
+    # 6. Production startup fails without secure JWT_SECRET_KEY
+    import subprocess
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from app.core.config import get_settings; get_settings.cache_clear(); get_settings()",
+        ],
+        env={**os.environ, "ENVIRONMENT": "production", "JWT_SECRET_KEY": ""},
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode != 0
+    assert "JWT_SECRET_KEY" in (proc.stderr + proc.stdout)
+    assert other_org_headers is not None
+
+
+def test_clarification_lifecycle_preserves_history_across_tbe_reruns():
+    lead_headers = _auth_headers("lead_test@engiai.io", role="Lead Engineer")
+    proj = client.post(
+        "/api/v1/projects",
+        headers=lead_headers,
+        json={"code": f"PRJ-CLR-{int(time.time()*1000)}", "name": "Clarification Lifecycle Test"},
+    ).json()
+    pid = proj["id"]
+
+    # Create MDS with Flow Rate = 150 m3/h
+    save = client.put(
+        f"/api/v1/mds/{pid}/items",
+        headers=lead_headers,
+        json=[{
+            "parameter_group": "Operating Conditions",
+            "parameter_key": "flow_rate",
+            "parameter_name": "Flow Rate (Rated)",
+            "required_value": "150",
+            "unit": "m³/h",
+            "criticality": "Mandatory",
+        }],
+    )
+    assert save.status_code == 200
+    assert client.post(f"/api/v1/mds/{pid}/approve", headers=lead_headers).status_code == 200
+
+    # Register vendor + upload deviating offer (140 m3/h)
+    v = client.post("/api/v1/vendors", headers=lead_headers, json={"project_id": pid, "name": "Vendor Lifecycle"}).json()
+    vid = v["id"]
+    up1 = client.post(
+        "/api/v1/documents/upload",
+        headers=lead_headers,
+        data={"project_id": str(pid), "category": "Vendor Technical Offer", "vendor_id": str(vid)},
+        files={"file": ("offer_r0.txt", io.BytesIO(b"Flow Rate: 140 m3/h\n"), "text/plain")},
+    )
+    assert up1.status_code == 200
+    assert client.post(f"/api/v1/projects/{pid}/process-all", headers=lead_headers).status_code == 200
+
+    # Run TBE #1 -> Draft clarification created
+    assert client.post(f"/api/v1/comparisons/run/{pid}", headers=lead_headers).status_code == 200
+    clars = client.get(f"/api/v1/projects/{pid}/clarifications", headers=lead_headers).json()
+    assert len(clars) == 1
+    cid = clars[0]["id"]
+    assert clars[0]["review_status"] == "Draft"
+    assert clars[0]["latest_tbe_status"] == "Deviating"
+
+    # Transition Draft -> Reviewed -> Sent -> Responded
+    for st in ("Reviewed", "Sent", "Responded"):
+        r = client.patch(f"/api/v1/clarifications/{cid}", headers=lead_headers, json={"review_status": st})
+        assert r.status_code == 200
+        assert r.json()["review_status"] == st
+
+    # Upload revised compliant offer (150 m3/h) and re-run TBE #2
+    up2 = client.post(
+        "/api/v1/documents/upload",
+        headers=lead_headers,
+        data={"project_id": str(pid), "category": "Vendor Technical Offer", "vendor_id": str(vid)},
+        files={"file": ("offer_r1.txt", io.BytesIO(b"Flow Rate: 150 m3/h\n"), "text/plain")},
+    )
+    assert up2.status_code == 200
+    assert client.post(f"/api/v1/projects/{pid}/process-all", headers=lead_headers).status_code == 200
+    assert client.post(f"/api/v1/comparisons/run/{pid}", headers=lead_headers).status_code == 200
+
+    # Clarification must NOT be auto-resolved; review_status stays Responded while latest_tbe_status is Compliant
+    clars2 = client.get(f"/api/v1/projects/{pid}/clarifications", headers=lead_headers).json()
+    assert len(clars2) == 1
+    assert clars2[0]["review_status"] == "Responded"
+    assert clars2[0]["latest_tbe_status"] == "Compliant"
+
+    # Resolving without explanation must fail (400)
+    bad_res = client.patch(
+        f"/api/v1/clarifications/{cid}",
+        headers=lead_headers,
+        json={"review_status": "Resolved"},
+    )
+    assert bad_res.status_code == 400
+
+    # Resolving with explicit explanation succeeds and records identity, timestamp & audit event
+    good_res = client.patch(
+        f"/api/v1/clarifications/{cid}",
+        headers=lead_headers,
+        json={
+            "review_status": "Resolved",
+            "resolution_explanation": "Verified revised offer R1 confirms 150 m3/h rated flow.",
+        },
+    )
+    assert good_res.status_code == 200
+    body = good_res.json()
+    assert body["review_status"] == "Resolved"
+    assert body["resolved_by_email"] == "lead@engiai.io"
+    assert body["resolved_at"] is not None
+    assert "150 m3/h" in body["resolution_explanation"]
+
+    events = client.get(f"/api/v1/audit-events?project_id={pid}", headers=lead_headers).json()
+    assert any(e["action"] == "CLARIFICATION_RESOLVED" for e in events)

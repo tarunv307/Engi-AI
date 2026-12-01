@@ -25,6 +25,13 @@ VALID_ROLES = [
     "Viewer",
 ]
 
+SELF_REGISTER_ROLES = [
+    "Mechanical Engineer",
+    "Reviewer",
+    "Procurement Officer",
+    "Viewer",
+]
+
 
 class RegisterRequest(BaseModel):
     email: EmailStr
@@ -48,7 +55,14 @@ def register(payload: RegisterRequest, db: Session = Depends(get_db)):
     if db.query(User).filter(User.email == payload.email).first():
         raise HTTPException(status_code=400, detail="Email already registered")
     if payload.role_name not in VALID_ROLES:
-        raise HTTPException(status_code=400, detail=f"Invalid role. Choose from: {VALID_ROLES}")
+        raise HTTPException(status_code=400, detail=f"Invalid role. Choose from: {SELF_REGISTER_ROLES}")
+    if payload.role_name not in SELF_REGISTER_ROLES:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Self-registration is not permitted for privileged role '{payload.role_name}'.",
+        )
+    if len(payload.password or "") < 8:
+        raise HTTPException(status_code=400, detail="Password must be at least 8 characters long")
 
     org = db.query(Organization).filter(Organization.name == payload.organization_name).first()
     if not org:
@@ -156,12 +170,35 @@ def me(current_user: User = Depends(get_current_user)):
     }
 
 
+@router.post("/logout")
+def logout(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    db.add(
+        AuditEvent(
+            actor_id=current_user.id,
+            actor_email=current_user.email,
+            actor_role=current_user.role_name,
+            action="USER_LOGOUT",
+            entity_type="User",
+            entity_id=current_user.id,
+            details="User logged out",
+        )
+    )
+    db.commit()
+    return {"status": "logged_out"}
+
+
 @router.get("/users")
 def list_users(
     current_user: User = Depends(require_roles(["Administrator", "Lead Engineer"])),
     db: Session = Depends(get_db),
 ):
-    users = db.query(User).all()
+    q = db.query(User)
+    if current_user.organization_id is not None:
+        q = q.filter(User.organization_id == current_user.organization_id)
+    users = q.all()
     return [
         {
             "id": u.id,

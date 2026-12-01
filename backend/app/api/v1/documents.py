@@ -19,7 +19,7 @@ from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
 from app.core.database import SessionLocal, get_db
-from app.core.security import get_current_user
+from app.core.security import get_current_user, verify_project_access
 from app.models import (
     AuditEvent,
     Document,
@@ -59,9 +59,7 @@ async def upload_document(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    proj = db.query(Project).filter(Project.id == project_id).first()
-    if not proj:
-        raise HTTPException(status_code=404, detail="Project not found")
+    proj = verify_project_access(db, project_id, current_user)
 
     safe_name = os.path.basename(file.filename or "upload.pdf")
     ext = os.path.splitext(safe_name.lower())[1]
@@ -183,6 +181,7 @@ def update_document_category(
     doc = db.query(Document).filter(Document.id == document_id).first()
     if not doc:
         raise HTTPException(status_code=404, detail="Document not found")
+    verify_project_access(db, doc.project_id, current_user)
     doc.category = payload.category
     if payload.category == "Vendor Technical Offer":
         vname = (payload.vendor_name or os.path.splitext(doc.filename)[0]).strip()
@@ -209,6 +208,7 @@ def delete_document(
     doc = db.query(Document).filter(Document.id == document_id).first()
     if not doc:
         raise HTTPException(status_code=404, detail="Document not found")
+    verify_project_access(db, doc.project_id, current_user)
 
     param_ids = [
         p.id for p in db.query(ExtractedParameter).filter(ExtractedParameter.document_id == doc.id).all()
@@ -236,6 +236,7 @@ def process_all_documents(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
+    verify_project_access(db, project_id, current_user)
     docs = (
         db.query(Document)
         .filter(Document.project_id == project_id)
@@ -288,6 +289,7 @@ def process_document(
     doc = db.query(Document).filter(Document.id == document_id).first()
     if not doc:
         raise HTTPException(status_code=404, detail="Document not found")
+    verify_project_access(db, doc.project_id, current_user)
 
     job_id = uuid.uuid4().hex
     job = ProcessingJob(
@@ -333,6 +335,7 @@ def get_job_status(
     job = db.query(ProcessingJob).filter(ProcessingJob.id == job_id).first()
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
+    verify_project_access(db, job.project_id, current_user)
     return {
         "job_id": job.id,
         "document_id": job.document_id,
@@ -348,6 +351,7 @@ def list_documents(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
+    verify_project_access(db, project_id, current_user)
     docs = (
         db.query(Document)
         .filter(Document.project_id == project_id)
@@ -392,6 +396,7 @@ def get_project_extractions(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
+    verify_project_access(db, project_id, current_user)
     params = (
         db.query(ExtractedParameter)
         .filter(ExtractedParameter.project_id == project_id)
@@ -467,6 +472,7 @@ def get_project_completeness(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
+    verify_project_access(db, project_id, current_user)
     params = db.query(ExtractedParameter).filter(ExtractedParameter.project_id == project_id).all()
     by_key = {}
     for p in params:
@@ -505,10 +511,14 @@ def get_project_completeness(
 @router.get("/documents/{document_id}/file")
 def download_original_document(
     document_id: int,
+    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
     doc = db.query(Document).filter(Document.id == document_id).first()
-    if not doc or not os.path.exists(doc.storage_path):
+    if not doc:
+        raise HTTPException(status_code=404, detail="Document file not found")
+    verify_project_access(db, doc.project_id, current_user)
+    if not os.path.exists(doc.storage_path):
         raise HTTPException(status_code=404, detail="Document file not found")
     return FileResponse(
         path=doc.storage_path,
@@ -523,6 +533,10 @@ def get_document_pages(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
+    doc = db.query(Document).filter(Document.id == document_id).first()
+    if not doc:
+        raise HTTPException(status_code=404, detail="Document not found")
+    verify_project_access(db, doc.project_id, current_user)
     pages = (
         db.query(DocumentPage)
         .filter(DocumentPage.document_id == document_id)
@@ -546,6 +560,10 @@ def get_document_extractions(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
+    doc = db.query(Document).filter(Document.id == document_id).first()
+    if not doc:
+        raise HTTPException(status_code=404, detail="Document not found")
+    verify_project_access(db, doc.project_id, current_user)
     params = (
         db.query(ExtractedParameter)
         .filter(ExtractedParameter.document_id == document_id)
@@ -602,6 +620,7 @@ def update_extraction(
     param = db.query(ExtractedParameter).filter(ExtractedParameter.id == parameter_id).first()
     if not param:
         raise HTTPException(status_code=404, detail="Extracted parameter not found")
+    verify_project_access(db, param.project_id, current_user)
 
     if payload.value is not None:
         param.value = payload.value

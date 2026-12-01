@@ -4,7 +4,7 @@ from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
-from app.core.security import get_current_user, require_roles
+from app.core.security import get_current_user, require_roles, verify_project_access
 from app.models import (
     ApprovalRecord,
     AuditEvent,
@@ -28,6 +28,7 @@ def trigger_validation(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
+    verify_project_access(db, project_id, current_user)
     run = run_deterministic_validation(db, project_id=project_id, triggered_by_id=current_user.id)
     issues = db.query(ValidationIssue).filter(ValidationIssue.validation_run_id == run.id).all()
     return {
@@ -58,6 +59,7 @@ def get_latest_validations(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
+    verify_project_access(db, project_id, current_user)
     run = (
         db.query(ValidationRun)
         .filter(ValidationRun.project_id == project_id)
@@ -103,6 +105,7 @@ def override_validation_issue(
     issue = db.query(ValidationIssue).filter(ValidationIssue.id == issue_id).first()
     if not issue:
         raise HTTPException(status_code=404, detail="Validation issue not found")
+    verify_project_access(db, issue.project_id, current_user)
     issue.overridden = True
     issue.override_reason = payload.reason
     issue.overridden_by_id = current_user.id
@@ -143,6 +146,7 @@ def get_mds_readiness(
 ):
     from app.models import Document
 
+    verify_project_access(db, project_id, current_user)
     docs = db.query(Document).filter(Document.project_id == project_id).all()
     has_pds = any(d.category == "Process Data Sheet" for d in docs)
     unresolved_conflicts = (
@@ -178,6 +182,7 @@ def generate_mds_from_extractions(
 ):
     from app.models import Document
 
+    verify_project_access(db, project_id, current_user)
     source_doc_ids = [
         d.id
         for d in db.query(Document)
@@ -284,6 +289,7 @@ def get_mds(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
+    verify_project_access(db, project_id, current_user)
     versions = (
         db.query(MDSVersion)
         .filter(MDSVersion.project_id == project_id)
@@ -330,6 +336,7 @@ def save_mds_items(
     current_user: User = Depends(require_roles(["Administrator", "Lead Engineer", "Mechanical Engineer"])),
     db: Session = Depends(get_db),
 ):
+    verify_project_access(db, project_id, current_user)
     active = (
         db.query(MDSVersion)
         .filter(MDSVersion.project_id == project_id)
@@ -380,6 +387,7 @@ def export_mds_csv(
     from fastapi.responses import StreamingResponse
     from app.models import Document
 
+    verify_project_access(db, project_id, current_user)
     ver = (
         db.query(MDSVersion)
         .filter(MDSVersion.project_id == project_id)
@@ -445,6 +453,7 @@ def approve_mds_version(
     current_user: User = Depends(require_roles(["Administrator", "Lead Engineer", "Reviewer"])),
     db: Session = Depends(get_db),
 ):
+    verify_project_access(db, project_id, current_user)
     active = (
         db.query(MDSVersion)
         .filter(MDSVersion.project_id == project_id)

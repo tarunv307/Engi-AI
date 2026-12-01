@@ -15,7 +15,7 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
-import { API_V1_URL, apiFetch, getAuthToken } from "@/lib/api";
+import { API_V1_URL, apiFetch, getAuthToken, openAuthenticatedBlob } from "@/lib/api";
 import { useProjectId } from "@/lib/useProjectId";
 
 interface MDSItem {
@@ -128,13 +128,18 @@ export default function MDSWorkspacePage() {
           <Button variant="outline" onClick={exportCSV} disabled={items.length === 0}>
             <Download className="w-4 h-4 mr-1.5" /> Excel/CSV
           </Button>
-          <a
-            href={`${API_V1_URL}/projects/${projectId}/reports/mds/pdf?download=true`}
+          <Button
+            variant="outline"
+            disabled={items.length === 0}
+            onClick={() =>
+              openAuthenticatedBlob(
+                `/projects/${projectId}/reports/mds/pdf?download=true`,
+                `engiai-mds-project-${projectId}.pdf`
+              )
+            }
           >
-            <Button variant="outline" disabled={items.length === 0}>
-              <Printer className="w-4 h-4 mr-1.5" /> PDF
-            </Button>
-          </a>
+            <Printer className="w-4 h-4 mr-1.5" /> PDF
+          </Button>
           {locked && (
             <Link href="/app/vendors">
               <Button className="bg-[#2478D4] hover:bg-[#1C62B0] text-white">

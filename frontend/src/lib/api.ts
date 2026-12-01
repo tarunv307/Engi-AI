@@ -89,7 +89,7 @@ export async function apiFetch<T>(
     }
     clearAuthSession();
     if (typeof window !== "undefined") {
-      window.location.href = "/login";
+      window.location.replace("/login");
     }
   }
 
@@ -105,4 +105,34 @@ export async function apiFetch<T>(
     throw new Error(msg || `HTTP ${res.status}`);
   }
   return res.json();
+}
+
+export async function openAuthenticatedBlob(
+  path: string,
+  downloadFilename?: string
+): Promise<void> {
+  const token = getAuthToken();
+  const headers = new Headers();
+  if (token) {
+    headers.set("Authorization", `Bearer ${token}`);
+  }
+  const res = await fetch(`${API_V1_URL}${path}`, {
+    headers,
+    cache: "no-store",
+  });
+  if (!res.ok) {
+    throw new Error(`Failed to fetch file (HTTP ${res.status})`);
+  }
+  const blob = await res.blob();
+  const url = URL.createObjectURL(blob);
+  if (downloadFilename) {
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = downloadFilename;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  } else {
+    window.open(url, "_blank", "noopener,noreferrer");
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+  }
 }

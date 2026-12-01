@@ -339,6 +339,19 @@ def run_tbe_comparison(db: Session, project_id: int) -> ComparisonRun:
             )
             db.add(res)
 
+            existing_non_draft = (
+                db.query(ClarificationQuestion)
+                .filter(
+                    ClarificationQuestion.project_id == project_id,
+                    ClarificationQuestion.vendor_name == vendor.name,
+                    ClarificationQuestion.parameter_name == mds.parameter_name,
+                    ClarificationQuestion.review_status != "Draft",
+                )
+                .all()
+            )
+            for ec in existing_non_draft:
+                ec.latest_tbe_status = status
+
             if status != "Compliant":
                 if not is_doc_ctrl:
                     db.add(
@@ -353,7 +366,7 @@ def run_tbe_comparison(db: Session, project_id: int) -> ComparisonRun:
                     )
 
                 c_key = (vendor.name, mds.parameter_name)
-                if c_key not in seen_clarifications:
+                if c_key not in seen_clarifications and not existing_non_draft:
                     seen_clarifications.add(c_key)
                     db.add(
                         ClarificationQuestion(
@@ -371,6 +384,7 @@ def run_tbe_comparison(db: Session, project_id: int) -> ComparisonRun:
                                 "Please clarify or confirm technical compliance."
                             ),
                             review_status="Draft",
+                            latest_tbe_status=status,
                         )
                     )
 

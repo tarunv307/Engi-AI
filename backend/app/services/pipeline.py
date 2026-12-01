@@ -125,11 +125,21 @@ def execute_document_pipeline(db: Session, document_id: int, job_id: str) -> Dic
 
             offer = db.query(VendorOffer).filter(VendorOffer.document_id == doc.id).first()
             if not offer:
+                latest_offer = (
+                    db.query(VendorOffer)
+                    .filter(
+                        VendorOffer.project_id == doc.project_id,
+                        VendorOffer.vendor_id == doc.vendor_id,
+                    )
+                    .order_by(VendorOffer.version_number.desc())
+                    .first()
+                )
+                next_offer_ver = (latest_offer.version_number + 1) if latest_offer else 1
                 offer = VendorOffer(
                     project_id=doc.project_id,
                     vendor_id=doc.vendor_id,
                     document_id=doc.id,
-                    version_number=1,
+                    version_number=next_offer_ver,
                 )
                 db.add(offer)
                 db.flush()
