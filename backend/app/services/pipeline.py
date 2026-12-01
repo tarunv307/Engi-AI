@@ -70,19 +70,28 @@ def execute_document_pipeline(db: Session, document_id: int, job_id: str) -> Dic
         # Always persist ExtractedParameter + ParameterEvidence so Engineering Review shows every document
         db.query(ExtractedParameter).filter(ExtractedParameter.document_id == doc.id).delete()
         for item in extracted:
+            if item["value"].lower() in ("not stated", "missing", "not provided"):
+                rev_status = "Missing"
+            elif item["confidence_score"] < 0.80:
+                rev_status = "Needs Review"
+            else:
+                rev_status = "AI Extracted"
+
             ep = ExtractedParameter(
                 project_id=doc.project_id,
                 document_id=doc.id,
                 parameter_key=item["parameter_key"],
                 parameter_name=item["parameter_name"],
                 value=item["value"],
+                numeric_value=item.get("numeric_value"),
                 original_value=item["original_value"],
                 original_unit=item["original_unit"],
                 normalized_value=item["normalized_value"],
                 normalized_unit=item["normalized_unit"],
+                notes=item.get("notes"),
                 extraction_method=item["extraction_method"],
                 confidence_score=item["confidence_score"],
-                review_status="Needs Review" if item["confidence_score"] < 0.80 else "Pending",
+                review_status=rev_status,
             )
             db.add(ep)
             db.flush()
@@ -92,6 +101,7 @@ def execute_document_pipeline(db: Session, document_id: int, job_id: str) -> Dic
                     document_id=doc.id,
                     page_number=item["page_number"],
                     sheet_name=item.get("sheet_name"),
+                    section_name=item.get("section_name"),
                     cell_reference=item.get("cell_reference"),
                     bbox_json=item.get("bbox_json"),
                     snippet=item.get("snippet"),

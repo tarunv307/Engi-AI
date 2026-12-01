@@ -34,7 +34,7 @@ def normalize_unit(value_str: Optional[str], unit_str: Optional[str]) -> Tuple[O
 
     u = unit_str.strip().lower().replace(" ", "")
 
-    if u in ("bar", "barg", "bara"):
+    if u in ("bar", "barg", "bara", "bar(g)", "bar(a)"):
         return round(num * 100.0, 4), "kPa"
     if u in ("mpa",):
         return round(num * 1000.0, 4), "kPa"
@@ -43,8 +43,10 @@ def normalize_unit(value_str: Optional[str], unit_str: Optional[str]) -> Tuple[O
     if u in ("kpa", "kpag"):
         return round(num, 4), "kPa"
 
-    if u in ("m3/hr", "m³/hr", "m3/h", "m³/h", "m^3/hr"):
+    if u in ("m3/hr", "m³/hr", "m3/h", "m³/h", "m^3/hr", "m^3/h"):
         return round(num / 3.6, 4), "L/s"
+    if u in ("%", "percent"):
+        return round(num, 4), "%"
     if u in ("gpm", "usgpm"):
         return round(num * 0.0630902, 4), "L/s"
     if u in ("l/min", "lpm"):

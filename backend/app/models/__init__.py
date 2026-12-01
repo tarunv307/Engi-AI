@@ -132,10 +132,12 @@ class ExtractedParameter(Base):
     parameter_key = Column(String(120), nullable=False, index=True)
     parameter_name = Column(String(200), nullable=False)
     value = Column(String(255), nullable=False)
+    numeric_value = Column(Float, nullable=True)
     original_value = Column(String(255), nullable=False)
     original_unit = Column(String(60), nullable=True)
     normalized_value = Column(Float, nullable=True)
     normalized_unit = Column(String(60), nullable=True)
+    notes = Column(Text, nullable=True)
     extraction_method = Column(String(60), nullable=False, default="deterministic")  # llm, deterministic, ocr, manual
     confidence_score = Column(Float, nullable=False, default=0.85)
     validation_status = Column(String(50), nullable=False, default="Pending")  # Valid, Missing, Conflict, Pending

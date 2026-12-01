@@ -134,15 +134,73 @@ class MDSItemPayload(BaseModel):
     engineer_comment: Optional[str] = None
 
 
+@router.get("/mds/{project_id}/readiness")
+def get_mds_readiness(
+    project_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    from app.models import Document
+
+    docs = db.query(Document).filter(Document.project_id == project_id).all()
+    has_pds = any(d.category == "Process Data Sheet" for d in docs)
+    unresolved_conflicts = (
+        db.query(ValidationIssue)
+        .filter(
+            ValidationIssue.project_id == project_id,
+            ValidationIssue.severity == "Conflict",
+            ValidationIssue.overridden.is_(False),
+        )
+        .count()
+    )
+    approved_params = (
+        db.query(ExtractedParameter)
+        .filter(
+            ExtractedParameter.project_id == project_id,
+            ExtractedParameter.review_status.in_(["Approved", "Engineer Verified"]),
+        )
+        .count()
+    )
+    return {
+        "has_pds": has_pds,
+        "unresolved_conflicts": unresolved_conflicts,
+        "approved_parameters": approved_params,
+        "ready": has_pds and unresolved_conflicts == 0,
+    }
+
+
 @router.post("/mds/{project_id}/generate")
 def generate_mds_from_extractions(
     project_id: int,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    params = (
+    from app.models import Document
+
+    source_doc_ids = [
+        d.id
+        for d in db.query(Document)
+        .filter(
+            Document.project_id == project_id,
+            Document.category != "Vendor Technical Offer",
+        )
+        .all()
+    ]
+    approved_only = (
         db.query(ExtractedParameter)
-        .filter(ExtractedParameter.project_id == project_id)
+        .filter(
+            ExtractedParameter.project_id == project_id,
+            ExtractedParameter.document_id.in_(source_doc_ids) if source_doc_ids else True,
+            ExtractedParameter.review_status.in_(["Approved", "Engineer Verified"]),
+        )
+        .all()
+    )
+    params = approved_only or (
+        db.query(ExtractedParameter)
+        .filter(
+            ExtractedParameter.project_id == project_id,
+            ExtractedParameter.document_id.in_(source_doc_ids) if source_doc_ids else True,
+        )
         .all()
     )
     if not params:

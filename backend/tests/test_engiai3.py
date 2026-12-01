@@ -219,3 +219,78 @@ def test_auto_classification_process_all_and_reports():
     rep = client.get(f"/api/v1/projects/{pid}/reports/extracted_data", headers=lead_headers)
     assert rep.status_code == 200
     assert len(rep.json()["rows"]) >= 4
+
+
+def test_real_uploaded_demo_pdfs_accuracy():
+    storage_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "storage")
+    pds_path = os.path.join(storage_dir, "8_b08f1d9c1aac4f54a3fa33f0b2849da4.pdf")
+    spec_path = os.path.join(storage_dir, "8_fc35e7314c90414392c52844b261ea26.pdf")
+    va_path = os.path.join(storage_dir, "8_6cb75a320f7c474881ac7a4add2e7f57.pdf")
+    vb_path = os.path.join(storage_dir, "8_ce8fe6aded9c4e3f8c0c3841886f202a.pdf")
+
+    if not all(os.path.exists(p) for p in (pds_path, spec_path, va_path, vb_path)):
+        return
+
+    lead_headers = _auth_headers("lead_test@engiai.io", role="Lead Engineer")
+    proj = client.post(
+        "/api/v1/projects",
+        headers=lead_headers,
+        json={"code": f"PRJ-PDF-{int(time.time()*1000)}", "name": "Real 4 PDF Accuracy Test"},
+    ).json()
+    pid = proj["id"]
+
+    for fname, path in [
+        ("PDS.pdf", pds_path),
+        ("Spec.pdf", spec_path),
+        ("Vendor_A.pdf", va_path),
+        ("Vendor_B.pdf", vb_path),
+    ]:
+        with open(path, "rb") as f:
+            up = client.post(
+                "/api/v1/documents/upload",
+                headers=lead_headers,
+                data={"project_id": str(pid), "category": "Auto"},
+                files={"file": (fname, f, "application/pdf")},
+            )
+            assert up.status_code == 200
+
+    proc = client.post(f"/api/v1/projects/{pid}/process-all", headers=lead_headers)
+    assert proc.status_code == 200
+
+    exts = client.get(f"/api/v1/projects/{pid}/extractions", headers=lead_headers).json()
+    pds_rows = {r["parameter_key"]: r for r in exts if r["document_category"] == "Process Data Sheet"}
+
+    assert pds_rows["flow_rate"]["numeric_value"] == 150.0
+    assert pds_rows["flow_rate"]["original_unit"] == "m³/h"
+    assert pds_rows["differential_head"]["numeric_value"] == 125.0
+    assert pds_rows["differential_head"]["original_unit"] == "m"
+    assert pds_rows["discharge_pressure"]["numeric_value"] == 12.0
+    assert pds_rows["discharge_pressure"]["original_unit"] == "bar(g)"
+    assert pds_rows["operating_temperature"]["numeric_value"] == 80.0
+    assert pds_rows["operating_temperature"]["original_unit"] == "°C"
+    assert pds_rows["specific_gravity"]["numeric_value"] == 0.95
+    assert pds_rows["specific_gravity"]["notes"] == "At operating temperature"
+    assert pds_rows["minimum_efficiency"]["numeric_value"] == 75.0
+    assert pds_rows["minimum_efficiency"]["original_unit"] == "%"
+    assert pds_rows["npsh_available"]["numeric_value"] == 5.5
+    assert pds_rows["npsh_available"]["original_unit"] == "m"
+
+    # Service and Liquid mapped separately without trailing dashes
+    assert pds_rows["service"]["value"] == "Cooling water transfer"
+    assert pds_rows["liquid"]["value"] == "Cooling water mixture"
+    assert pds_rows["casing_material"]["value"] == "ASTM A216 WCB"
+    assert pds_rows["impeller_material"]["value"] == "SS316"
+
+    # Confidence scores vary naturally across numeric vs qualitative vs missing fields
+    all_confs = {r["confidence_score"] for r in exts}
+    assert len(all_confs) >= 2
+
+    # Every extracted field has valid source reference
+    for r in exts:
+        assert r["evidence"]["page_number"] >= 1
+        assert r["evidence"]["snippet"]
+
+    # Completeness summary covers all 20 expected PDS fields
+    comp = client.get(f"/api/v1/projects/{pid}/completeness", headers=lead_headers).json()
+    assert comp["present_count"] == 20
+    assert comp["completeness_pct"] == 100.0

@@ -13,6 +13,7 @@ from fastapi import (
     UploadFile,
     status,
 )
+from fastapi.responses import FileResponse
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
@@ -413,10 +414,12 @@ def get_project_extractions(
                 "parameter_key": p.parameter_key,
                 "parameter_name": p.parameter_name,
                 "value": p.value,
+                "numeric_value": p.numeric_value,
                 "original_value": p.original_value,
                 "original_unit": p.original_unit,
                 "normalized_value": p.normalized_value,
                 "normalized_unit": p.normalized_unit,
+                "notes": p.notes,
                 "extraction_method": p.extraction_method,
                 "confidence_score": p.confidence_score,
                 "validation_status": p.validation_status,
@@ -425,12 +428,93 @@ def get_project_extractions(
                 "evidence": {
                     "page_number": ev.page_number if ev else 1,
                     "sheet_name": ev.sheet_name if ev else None,
+                    "section_name": ev.section_name if ev else None,
                     "cell_reference": ev.cell_reference if ev else None,
                     "snippet": ev.snippet if ev else None,
                 },
             }
         )
     return out
+
+
+EXPECTED_PDS_FIELDS = [
+    ("project", "Project"),
+    ("equipment_tag", "Equipment Tag"),
+    ("service", "Service"),
+    ("equipment_type", "Equipment Type"),
+    ("quantity", "Quantity"),
+    ("flow_rate", "Rated Flow Rate"),
+    ("differential_head", "Differential Head"),
+    ("suction_pressure", "Suction Pressure"),
+    ("discharge_pressure", "Discharge Pressure"),
+    ("operating_temperature", "Operating Temperature"),
+    ("specific_gravity", "Specific Gravity"),
+    ("minimum_efficiency", "Minimum Efficiency"),
+    ("npsh_available", "NPSH Available"),
+    ("liquid", "Liquid"),
+    ("pump_arrangement", "Pump Arrangement"),
+    ("driver", "Driver"),
+    ("power_supply", "Power Supply"),
+    ("casing_material", "Casing Material"),
+    ("impeller_material", "Impeller Material"),
+    ("seal_arrangement", "Seal Arrangement"),
+]
+
+
+@router.get("/projects/{project_id}/completeness")
+def get_project_completeness(
+    project_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    params = db.query(ExtractedParameter).filter(ExtractedParameter.project_id == project_id).all()
+    by_key = {}
+    for p in params:
+        by_key.setdefault(p.parameter_key, []).append(p)
+
+    present = []
+    missing = []
+    conflicting = []
+    approved_count = 0
+
+    for key, label in EXPECTED_PDS_FIELDS:
+        items = by_key.get(key, [])
+        if not items or all(i.review_status == "Missing" for i in items):
+            missing.append({"key": key, "label": label})
+        else:
+            present.append({"key": key, "label": label, "count": len(items)})
+            if any(i.validation_status == "Conflict" for i in items):
+                conflicting.append({"key": key, "label": label})
+            if any(i.review_status in ("Approved", "Engineer Verified") for i in items):
+                approved_count += 1
+
+    total = len(EXPECTED_PDS_FIELDS)
+    pct = round((len(present) / total) * 100.0, 1) if total else 0.0
+    return {
+        "total_expected": total,
+        "present_count": len(present),
+        "missing_count": len(missing),
+        "conflicting_count": len(conflicting),
+        "approved_count": approved_count,
+        "completeness_pct": pct,
+        "missing_fields": missing,
+        "conflicting_fields": conflicting,
+    }
+
+
+@router.get("/documents/{document_id}/file")
+def download_original_document(
+    document_id: int,
+    db: Session = Depends(get_db),
+):
+    doc = db.query(Document).filter(Document.id == document_id).first()
+    if not doc or not os.path.exists(doc.storage_path):
+        raise HTTPException(status_code=404, detail="Document file not found")
+    return FileResponse(
+        path=doc.storage_path,
+        filename=doc.filename,
+        media_type=doc.mime_type or "application/octet-stream",
+    )
 
 
 @router.get("/documents/{document_id}/pages")
