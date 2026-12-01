@@ -1,356 +1,513 @@
 "use client";
 
-import React, { useRef, useState } from "react";
-import { Canvas, useFrame } from "@react-three/fiber";
-import { Html, OrbitControls } from "@react-three/drei";
+import React, { Suspense, useEffect, useMemo, useRef, useState } from "react";
+import { Canvas, ThreeEvent, useFrame } from "@react-three/fiber";
+import {
+  ContactShadows,
+  Environment,
+  Lightformer,
+  OrbitControls,
+  useGLTF,
+  useProgress,
+} from "@react-three/drei";
 import * as THREE from "three";
-import { Layers, Tag, RotateCcw } from "lucide-react";
+import gsap from "gsap";
+import {
+  Layers,
+  Scissors,
+  RotateCcw,
+  Box,
+  Info,
+  AlertTriangle,
+} from "lucide-react";
 
-export type PumpPart = "casing" | "impeller" | "shaft" | "motor" | null;
+const MODEL_URL = "/models/centrifugal-pump/pump-assembly.glb";
 
-const PART_DETAILS: Record<
-  Exclude<PumpPart, null>,
-  { title: string; material: string; role: string }
-> = {
+export type ComponentCategory =
+  | "casing"
+  | "impeller"
+  | "shaft"
+  | "bearings"
+  | "seal"
+  | "coupling"
+  | "motor"
+  | "baseplate";
+
+interface ComponentMeta {
+  id: ComponentCategory;
+  label: string;
+  material: string;
+  description: string;
+}
+
+const COMPONENT_CATALOG: Record<ComponentCategory, ComponentMeta> = {
   casing: {
-    title: "Volute Casing & Nozzles",
-    material: "ASTM A216 WCB (Configurable)",
-    role: "Converts fluid kinetic energy into discharge pressure; houses suction and discharge flanges.",
+    id: "casing",
+    label: "Volute Casing & Flanges",
+    material: "Cast Steel / Stainless Steel (PBR)",
+    description:
+      "Spiral volute casing with DN50 axial suction flange, DN32 tangential discharge flange, and bolted suction cover.",
   },
   impeller: {
-    title: "Closed Radial Impeller",
-    material: "Stainless Steel 316 / CF8M",
-    role: "Transfers rotational mechanical energy to the process fluid to achieve rated flow and differential head.",
+    id: "impeller",
+    label: "Six-Vane Shrouded Impeller",
+    material: "Cast Bronze / Alloy",
+    description:
+      "Closed radial 6-vane impeller keyed to the pump shaft; transfers kinetic energy to the process fluid.",
   },
   shaft: {
-    title: "Drive Shaft & Mechanical Seal",
-    material: "AISI 4140 / Seal Plan 11/52",
-    role: "Transmits torque from the driver to the impeller while preventing process fluid leakage.",
+    id: "shaft",
+    label: "Pump & Motor Drive Shaft",
+    material: "Machined Alloy Steel",
+    description:
+      "Precision-ground horizontal shaft transmitting torque from the electric motor through the coupling to the impeller.",
+  },
+  bearings: {
+    id: "bearings",
+    label: "Bearing Housing & Rolling Bearings",
+    material: "Cast Housing / Steel Rolling Elements",
+    description:
+      "Tapered bearing pedestal and dual rolling bearings supporting radial and axial rotor loads.",
+  },
+  seal: {
+    id: "seal",
+    label: "Back Cover & Seal Plate",
+    material: "Machined Steel / Seal Chamber",
+    description:
+      "Seated back cover and seal plate enclosing the volute chamber around the rotating pump shaft.",
+  },
+  coupling: {
+    id: "coupling",
+    label: "Flexible Coupling & Safety Hood",
+    material: "Steel Hubs / Elastomer Spider / Orange Guard",
+    description:
+      "Pump and motor coupling hubs joined by a flexible spider beneath a removable ventilated safety guard.",
   },
   motor: {
-    title: "Electric Driver Motor",
-    material: "TEFC Squirrel Cage Induction",
-    role: "Supplies rated shaft power (kW) at synchronous operating speed (RPM).",
+    id: "motor",
+    label: "Finned Electric Driver Motor",
+    material: "Industrial Blue Finned Frame",
+    description:
+      "TEFC finned electric motor with cooling fan cowling, terminal box, cable gland, and cast mounting feet.",
+  },
+  baseplate: {
+    id: "baseplate",
+    label: "Common Baseplate & Isolation Feet",
+    material: "Drilled Structural Base / Rubber Mounts",
+    description:
+      "Rigid drilled common baseplate with four rubber isolation feet maintaining pump-to-motor alignment.",
   },
 };
 
-function PumpAssembly({
+function classifyNode(nodeName: string): ComponentCategory {
+  const n = nodeName.toLowerCase();
+  if (n.includes("impeller")) return "impeller";
+  if (n.includes("seal")) return "seal";
+  if (n.includes("bearing") || n.includes("pedestal") || n.includes("oil fill"))
+    return "bearings";
+  if (n.includes("shaft")) return "shaft";
+  if (n.includes("coupling") || n.includes("hood")) return "coupling";
+  if (
+    n.includes("motor") ||
+    n.includes("terminal") ||
+    n.includes("cable") ||
+    n.includes("fan") ||
+    n.includes("bell")
+  )
+    return "motor";
+  if (n.includes("base") || n.includes("rubber")) return "baseplate";
+  return "casing";
+}
+
+function explodeOffsetFor(nodeName: string): [number, number, number] {
+  const n = nodeName.toLowerCase();
+  if (n.includes("suction") || n.includes("dn50") || n.includes("volute face fixing"))
+    return [-0.72, 0, 0];
+  if (n.includes("volute") || n.includes("dn32") || n.includes("drain"))
+    return [-0.38, 0, 0];
+  if (n.includes("impeller")) return [-0.08, 0, 0];
+  if (n.includes("seal")) return [0.16, 0, 0];
+  if (n.includes("bearing") || n.includes("pedestal") || n.includes("oil fill"))
+    return [0.36, 0, 0];
+  if (n.includes("pump shaft")) return [0.18, 0.22, 0];
+  if (n.includes("hood")) return [0.55, 0.45, 0];
+  if (n.includes("coupling") || n.includes("spider")) return [0.55, 0, 0];
+  if (n.includes("base") || n.includes("rubber")) return [0, -0.22, 0];
+  if (
+    n.includes("motor") ||
+    n.includes("terminal") ||
+    n.includes("cable") ||
+    n.includes("fan") ||
+    n.includes("bell")
+  )
+    return [0.85, 0, 0];
+  return [0, 0, 0];
+}
+
+function CADPumpAssembly({
   exploded,
-  showLabels,
-  selectedPart,
+  cutaway,
+  selectedCategory,
   onSelectPart,
 }: {
   exploded: boolean;
-  showLabels: boolean;
-  selectedPart: PumpPart;
-  onSelectPart: (p: PumpPart) => void;
+  cutaway: boolean;
+  selectedCategory: ComponentCategory | null;
+  onSelectPart: (category: ComponentCategory, meshName: string) => void;
 }) {
+  const { scene } = useGLTF(MODEL_URL);
   const groupRef = useRef<THREE.Group>(null);
-  const casingRef = useRef<THREE.Group>(null);
-  const impellerRef = useRef<THREE.Group>(null);
-  const shaftRef = useRef<THREE.Group>(null);
-  const motorRef = useRef<THREE.Group>(null);
 
+  const clipPlane = useMemo(
+    () => new THREE.Plane(new THREE.Vector3(0, 0, -1), 0.02),
+    []
+  );
+
+  // Clone scene once so each mesh can be independently animated & styled
+  const parts = useMemo(() => {
+    const list: Array<{
+      name: string;
+      category: ComponentCategory;
+      geometry: THREE.BufferGeometry;
+      material: THREE.MeshStandardMaterial;
+      basePos: THREE.Vector3;
+    }> = [];
+
+    scene.traverse((obj) => {
+      if ((obj as THREE.Mesh).isMesh) {
+        const mesh = obj as THREE.Mesh;
+        const origMat = mesh.material as THREE.MeshStandardMaterial;
+        const mat = origMat.clone();
+        mat.side = THREE.DoubleSide;
+        list.push({
+          name: mesh.name || "component",
+          category: classifyNode(mesh.name || ""),
+          geometry: mesh.geometry,
+          material: mat,
+          basePos: mesh.position.clone(),
+        });
+      }
+    });
+    return list;
+  }, [scene]);
+
+  const meshRefs = useRef<Record<string, THREE.Mesh | null>>({});
+
+  // GSAP Exploded / Assembled View animation
+  useEffect(() => {
+    parts.forEach((p) => {
+      const m = meshRefs.current[p.name];
+      if (!m) return;
+      const [ox, oy, oz] = exploded ? explodeOffsetFor(p.name) : [0, 0, 0];
+      gsap.to(m.position, {
+        x: p.basePos.x + ox,
+        y: p.basePos.y + oy,
+        z: p.basePos.z + oz,
+        duration: 0.85,
+        ease: "power3.inOut",
+      });
+    });
+  }, [exploded, parts]);
+
+  // Update Cutaway Clipping Planes & Selection Highlight
+  useEffect(() => {
+    parts.forEach((p) => {
+      const isCasingOrHousing =
+        p.category === "casing" || p.category === "motor" || p.category === "coupling";
+      p.material.clippingPlanes = cutaway && isCasingOrHousing ? [clipPlane] : [];
+      p.material.clipShadows = true;
+
+      if (selectedCategory && p.category === selectedCategory) {
+        p.material.emissive.set("#2478D4");
+        p.material.emissiveIntensity = 0.35;
+      } else {
+        p.material.emissive.set("#000000");
+        p.material.emissiveIntensity = 0;
+      }
+      p.material.needsUpdate = true;
+    });
+  }, [cutaway, selectedCategory, parts, clipPlane]);
+
+  // Subtle idle rotation when nothing is selected
   useFrame((_, delta) => {
-    if (groupRef.current && !selectedPart) {
-      groupRef.current.rotation.y += delta * 0.15;
-    }
-    if (impellerRef.current) {
-      impellerRef.current.rotation.z -= delta * 1.4;
-    }
-    if (casingRef.current) {
-      casingRef.current.position.x = THREE.MathUtils.lerp(
-        casingRef.current.position.x,
-        exploded ? -1.45 : -0.8,
-        0.08
-      );
-    }
-    if (impellerRef.current) {
-      impellerRef.current.position.x = THREE.MathUtils.lerp(
-        impellerRef.current.position.x,
-        exploded ? -0.65 : -0.8,
-        0.08
-      );
-    }
-    if (shaftRef.current) {
-      shaftRef.current.position.x = THREE.MathUtils.lerp(
-        shaftRef.current.position.x,
-        exploded ? 0.25 : 0.05,
-        0.08
-      );
-    }
-    if (motorRef.current) {
-      motorRef.current.position.x = THREE.MathUtils.lerp(
-        motorRef.current.position.x,
-        exploded ? 1.55 : 1.05,
-        0.08
-      );
+    if (groupRef.current && !selectedCategory && !exploded && !cutaway) {
+      groupRef.current.rotation.y += delta * 0.12;
     }
   });
 
+  const handlePointerClick = (
+    e: ThreeEvent<MouseEvent>,
+    category: ComponentCategory,
+    name: string
+  ) => {
+    e.stopPropagation();
+    onSelectPart(category, name);
+  };
+
   return (
-    <group ref={groupRef} position={[0, -0.1, 0]}>
-      {/* Baseplate */}
-      <mesh position={[0.1, -1.12, 0]}>
-        <boxGeometry args={[4.2, 0.14, 1.5]} />
-        <meshStandardMaterial color="#142B49" metalness={0.5} roughness={0.4} />
-      </mesh>
-
-      {/* Volute Casing */}
-      <group
-        ref={casingRef}
-        position={[-0.8, 0, 0]}
-        onClick={(e) => {
-          e.stopPropagation();
-          onSelectPart("casing");
-        }}
-      >
-        <mesh rotation={[0, Math.PI / 2, 0]}>
-          <torusGeometry args={[0.7, 0.26, 20, 48]} />
-          <meshStandardMaterial
-            color={selectedPart === "casing" ? "#2478D4" : "#64748B"}
-            metalness={0.7}
-            roughness={0.28}
-            transparent
-            opacity={0.78}
-          />
-        </mesh>
-        <mesh position={[0, 0.92, 0]}>
-          <cylinderGeometry args={[0.19, 0.22, 0.7, 24]} />
-          <meshStandardMaterial
-            color={selectedPart === "casing" ? "#2478D4" : "#475569"}
-            metalness={0.75}
-            roughness={0.25}
-          />
-        </mesh>
-        <mesh position={[-0.5, 0, 0]} rotation={[0, 0, Math.PI / 2]}>
-          <cylinderGeometry args={[0.24, 0.26, 0.5, 24]} />
-          <meshStandardMaterial
-            color={selectedPart === "casing" ? "#2478D4" : "#475569"}
-            metalness={0.75}
-            roughness={0.25}
-          />
-        </mesh>
-        <Html
-          position={[0, 1.45, 0]}
-          center
-          style={{
-            display: showLabels ? "block" : "none",
-            pointerEvents: showLabels ? "auto" : "none",
+    <group ref={groupRef} position={[0, -0.55, 0]}>
+      {parts.map((p) => (
+        <mesh
+          key={p.name}
+          ref={(el) => {
+            meshRefs.current[p.name] = el;
           }}
-        >
-          <button
-            type="button"
-            onClick={() => onSelectPart("casing")}
-            className="px-2 py-0.5 rounded bg-white/95 border border-[#DCE4EE] text-[11px] font-semibold text-[#142B49] shadow-sm whitespace-nowrap hover:border-[#2478D4]"
-          >
-            Volute Casing
-          </button>
-        </Html>
-      </group>
-
-      {/* Impeller */}
-      <group
-        ref={impellerRef}
-        position={[-0.8, 0, 0]}
-        rotation={[0, Math.PI / 2, 0]}
-        onClick={(e) => {
-          e.stopPropagation();
-          onSelectPart("impeller");
-        }}
-      >
-        <mesh>
-          <cylinderGeometry args={[0.2, 0.2, 0.2, 24]} />
-          <meshStandardMaterial
-            color={selectedPart === "impeller" ? "#21865B" : "#2478D4"}
-            metalness={0.85}
-            roughness={0.2}
-          />
-        </mesh>
-        {[0, 1, 2, 3, 4, 5].map((idx) => {
-          const angle = (idx * Math.PI) / 3;
-          return (
-            <mesh
-              key={idx}
-              position={[Math.cos(angle) * 0.32, 0, Math.sin(angle) * 0.32]}
-              rotation={[0, -angle + 0.4, 0]}
-            >
-              <boxGeometry args={[0.34, 0.14, 0.05]} />
-              <meshStandardMaterial
-                color={selectedPart === "impeller" ? "#21865B" : "#60A5FA"}
-                metalness={0.85}
-                roughness={0.2}
-              />
-            </mesh>
-          );
-        })}
-        <Html
-          position={[0, -0.78, 0]}
-          center
-          style={{
-            display: showLabels ? "block" : "none",
-            pointerEvents: showLabels ? "auto" : "none",
-          }}
-        >
-          <button
-            type="button"
-            onClick={() => onSelectPart("impeller")}
-            className="px-2 py-0.5 rounded bg-white/95 border border-[#DCE4EE] text-[11px] font-semibold text-[#142B49] shadow-sm whitespace-nowrap hover:border-[#2478D4]"
-          >
-            Impeller
-          </button>
-        </Html>
-      </group>
-
-      {/* Drive Shaft */}
-      <group
-        ref={shaftRef}
-        position={[0.05, 0, 0]}
-        onClick={(e) => {
-          e.stopPropagation();
-          onSelectPart("shaft");
-        }}
-      >
-        <mesh rotation={[0, 0, Math.PI / 2]}>
-          <cylinderGeometry args={[0.08, 0.08, 1.5, 20]} />
-          <meshStandardMaterial
-            color={selectedPart === "shaft" ? "#C47B20" : "#94A3B8"}
-            metalness={0.9}
-            roughness={0.15}
-          />
-        </mesh>
-        <Html
-          position={[0, 0.45, 0]}
-          center
-          style={{
-            display: showLabels ? "block" : "none",
-            pointerEvents: showLabels ? "auto" : "none",
-          }}
-        >
-          <button
-            type="button"
-            onClick={() => onSelectPart("shaft")}
-            className="px-2 py-0.5 rounded bg-white/95 border border-[#DCE4EE] text-[11px] font-semibold text-[#142B49] shadow-sm whitespace-nowrap hover:border-[#2478D4]"
-          >
-            Shaft &amp; Seal
-          </button>
-        </Html>
-      </group>
-
-      {/* Electric Motor */}
-      <group
-        ref={motorRef}
-        position={[1.05, 0, 0]}
-        onClick={(e) => {
-          e.stopPropagation();
-          onSelectPart("motor");
-        }}
-      >
-        <mesh rotation={[0, 0, Math.PI / 2]}>
-          <cylinderGeometry args={[0.48, 0.48, 1.15, 28]} />
-          <meshStandardMaterial
-            color={selectedPart === "motor" ? "#2478D4" : "#1E3A5F"}
-            metalness={0.6}
-            roughness={0.35}
-          />
-        </mesh>
-        <Html
-          position={[0, 0.85, 0]}
-          center
-          style={{
-            display: showLabels ? "block" : "none",
-            pointerEvents: showLabels ? "auto" : "none",
-          }}
-        >
-          <button
-            type="button"
-            onClick={() => onSelectPart("motor")}
-            className="px-2 py-0.5 rounded bg-white/95 border border-[#DCE4EE] text-[11px] font-semibold text-[#142B49] shadow-sm whitespace-nowrap hover:border-[#2478D4]"
-          >
-            Driver Motor
-          </button>
-        </Html>
-      </group>
+          geometry={p.geometry}
+          material={p.material}
+          position={p.basePos}
+          castShadow
+          receiveShadow
+          onClick={(e) => handlePointerClick(e, p.category, p.name)}
+        />
+      ))}
     </group>
   );
 }
 
-export function PumpExperience3D() {
-  const [exploded, setExploded] = useState(false);
-  const [showLabels, setShowLabels] = useState(true);
-  const [selectedPart, setSelectedPart] = useState<PumpPart>(null);
-
+function LoadingOverlay() {
+  const { progress } = useProgress();
   return (
-    <div className="relative w-full h-[380px] rounded-xl border border-[#DCE4EE] bg-white tech-grid-bg overflow-hidden shadow-sm">
-      {/* Controls Bar */}
-      <div className="absolute top-3 left-3 right-3 z-10 flex items-center justify-between gap-2 pointer-events-none">
-        <div className="flex items-center gap-2 pointer-events-auto">
-          <button
-            type="button"
-            onClick={() => setExploded((v) => !v)}
-            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-semibold border transition-colors ${
-              exploded
-                ? "bg-[#2478D4] text-white border-[#2478D4]"
-                : "bg-white/95 text-[#142B49] border-[#DCE4EE] hover:bg-[#E9F3FF]"
-            }`}
-          >
-            <Layers className="w-3.5 h-3.5" />
-            {exploded ? "Exploded View" : "Assembled View"}
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setShowLabels((v) => !v)}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-semibold bg-white/95 text-[#142B49] border border-[#DCE4EE] hover:bg-[#E9F3FF]"
-          >
-            <Tag className="w-3.5 h-3.5" />
-            {showLabels ? "Hide Labels" : "Show Labels"}
-          </button>
+    <div className="absolute inset-0 z-20 flex flex-col items-center justify-center bg-[#F7F9FC]/90 backdrop-blur-xs">
+      <div className="w-56 space-y-2 text-center">
+        <p className="text-xs font-semibold text-[#142B49]">
+          Loading CAD Assembly... {Math.round(progress)}%
+        </p>
+        <div className="h-1.5 w-full bg-[#DCE4EE] rounded-full overflow-hidden">
+          <div
+            className="h-full bg-[#2478D4] transition-all duration-200"
+            style={{ width: `${progress}%` }}
+          />
         </div>
-
-        {selectedPart && (
-          <button
-            type="button"
-            onClick={() => setSelectedPart(null)}
-            className="pointer-events-auto inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md text-xs font-medium bg-white/95 text-[#4B607F] border border-[#DCE4EE] hover:text-[#142B49]"
-          >
-            <RotateCcw className="w-3 h-3" /> Reset Selection
-          </button>
-        )}
       </div>
-
-      <Canvas camera={{ position: [2.9, 1.5, 4.1], fov: 40 }} dpr={[1, 2]}>
-        <ambientLight intensity={0.85} />
-        <directionalLight position={[5, 6, 5]} intensity={1.3} color="#FFFFFF" />
-        <directionalLight position={[-4, 2, -4]} intensity={0.6} color="#2478D4" />
-        <gridHelper args={[14, 28, "#CBD5E1", "#E2E8F0"]} position={[0, -1.2, 0]} />
-        <PumpAssembly
-          exploded={exploded}
-          showLabels={showLabels}
-          selectedPart={selectedPart}
-          onSelectPart={setSelectedPart}
-        />
-        <OrbitControls enablePan={false} minDistance={2.6} maxDistance={6.5} />
-      </Canvas>
-
-      {/* Component Information Panel */}
-      {selectedPart ? (
-        <div className="absolute bottom-3 left-3 right-3 sm:right-auto sm:max-w-sm bg-white/95 backdrop-blur-sm border border-[#2478D4] rounded-lg p-3 shadow-md">
-          <p className="text-xs font-bold text-[#142B49]">
-            {PART_DETAILS[selectedPart].title}
-          </p>
-          <p className="text-[11px] font-medium text-[#2478D4] mt-0.5">
-            {PART_DETAILS[selectedPart].material}
-          </p>
-          <p className="text-xs text-[#4B607F] mt-1">
-            {PART_DETAILS[selectedPart].role}
-          </p>
-        </div>
-      ) : (
-        <div className="pointer-events-none absolute bottom-3 left-3 px-2.5 py-1 rounded bg-white/90 border border-[#DCE4EE] text-[11px] text-[#4B607F]">
-          Drag to orbit • Scroll to zoom • Click any pump component to inspect
-        </div>
-      )}
     </div>
   );
 }
+
+class CanvasErrorBoundary extends React.Component<
+  { children: React.ReactNode },
+  { hasError: boolean }
+> {
+  constructor(props: { children: React.ReactNode }) {
+    super(props);
+    this.state = { hasError: false };
+  }
+  static getDerivedStateFromError() {
+    return { hasError: true };
+  }
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="w-full h-full flex flex-col items-center justify-center p-6 text-center bg-[#F7F9FC]">
+          <AlertTriangle className="w-8 h-8 text-[#C47B20] mb-2" />
+          <p className="text-sm font-semibold text-[#142B49]">
+            3D WebGL Viewport Unavailable
+          </p>
+          <p className="text-xs text-[#4B607F] mt-1 max-w-sm">
+            Your browser or device could not initialize WebGL. All EngiAI document
+            intelligence, MDS, and TBE workflows remain fully operational.
+          </p>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
+export function PumpExperience3D() {
+  const [exploded, setExploded] = useState(false);
+  const [cutaway, setCutaway] = useState(false);
+  const [selectedCategory, setSelectedCategory] =
+    useState<ComponentCategory | null>(null);
+  const [selectedNodeName, setSelectedNodeName] = useState<string | null>(null);
+
+  const selectedMeta = selectedCategory ? COMPONENT_CATALOG[selectedCategory] : null;
+
+  return (
+    <div className="space-y-3">
+      <div className="relative w-full h-[430px] rounded-xl border border-[#DCE4EE] bg-gradient-to-b from-[#FFFFFF] to-[#F1F5F9] overflow-hidden shadow-sm">
+        {/* Top Controls Bar */}
+        <div className="absolute top-3 left-3 right-3 z-10 flex flex-wrap items-center justify-between gap-2 pointer-events-none">
+          <div className="flex flex-wrap items-center gap-2 pointer-events-auto">
+            <button
+              type="button"
+              onClick={() => {
+                setExploded(false);
+                setCutaway(false);
+              }}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-semibold border transition-colors ${
+                !exploded && !cutaway
+                  ? "bg-[#142B49] text-white border-[#142B49]"
+                  : "bg-white/95 text-[#142B49] border-[#DCE4EE] hover:bg-[#E9F3FF]"
+              }`}
+            >
+              <Box className="w-3.5 h-3.5" /> Assembled
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setExploded((v) => !v)}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-semibold border transition-colors ${
+                exploded
+                  ? "bg-[#2478D4] text-white border-[#2478D4]"
+                  : "bg-white/95 text-[#142B49] border-[#DCE4EE] hover:bg-[#E9F3FF]"
+              }`}
+            >
+              <Layers className="w-3.5 h-3.5" /> Exploded View
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setCutaway((v) => !v)}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-semibold border transition-colors ${
+                cutaway
+                  ? "bg-[#C47B20] text-white border-[#C47B20]"
+                  : "bg-white/95 text-[#142B49] border-[#DCE4EE] hover:bg-[#E9F3FF]"
+              }`}
+            >
+              <Scissors className="w-3.5 h-3.5" /> Section Cutaway
+            </button>
+          </div>
+
+          {selectedCategory && (
+            <button
+              type="button"
+              onClick={() => {
+                setSelectedCategory(null);
+                setSelectedNodeName(null);
+              }}
+              className="pointer-events-auto inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md text-xs font-medium bg-white/95 text-[#4B607F] border border-[#DCE4EE] hover:text-[#142B49]"
+            >
+              <RotateCcw className="w-3 h-3" /> Reset Selection
+            </button>
+          )}
+        </div>
+
+        <CanvasErrorBoundary>
+          <Suspense fallback={<LoadingOverlay />}>
+            <Canvas
+              shadows
+              dpr={[1, 2]}
+              gl={{ localClippingEnabled: true, antialias: true }}
+              camera={{ position: [2.4, 1.35, 2.8], fov: 38 }}
+            >
+              <color attach="background" args={["#F7F9FC"]} />
+              <ambientLight intensity={0.45} />
+              <directionalLight
+                position={[4, 6, 4]}
+                intensity={1.6}
+                castShadow
+                shadow-mapSize={[1024, 1024]}
+              />
+              <directionalLight position={[-4, 3, -3]} intensity={0.6} color="#DCEBFF" />
+
+              {/* Studio PBR Environment Reflections */}
+              <Environment resolution={256}>
+                <group rotation={[-Math.PI / 3, 0, 0]}>
+                  <Lightformer
+                    form="rect"
+                    intensity={2.2}
+                    position={[0, 5, -5]}
+                    scale={[10, 4, 1]}
+                  />
+                  <Lightformer
+                    form="rect"
+                    intensity={1.4}
+                    position={[-5, 2, 2]}
+                    rotation-y={Math.PI / 2}
+                    scale={[8, 3, 1]}
+                  />
+                  <Lightformer
+                    form="rect"
+                    intensity={1.2}
+                    position={[5, 2, 2]}
+                    rotation-y={-Math.PI / 2}
+                    scale={[8, 3, 1]}
+                  />
+                </group>
+              </Environment>
+
+              <CADPumpAssembly
+                exploded={exploded}
+                cutaway={cutaway}
+                selectedCategory={selectedCategory}
+                onSelectPart={(cat, nodeName) => {
+                  setSelectedCategory(cat);
+                  setSelectedNodeName(nodeName);
+                }}
+              />
+
+              <ContactShadows
+                position={[0, -0.55, 0]}
+                opacity={0.45}
+                scale={6}
+                blur={2.2}
+                far={3}
+              />
+              <OrbitControls
+                enablePan
+                minDistance={1.6}
+                maxDistance={6.0}
+                maxPolarAngle={Math.PI / 2 + 0.05}
+              />
+            </Canvas>
+          </Suspense>
+        </CanvasErrorBoundary>
+
+        {/* Component Inspection Panel */}
+        {selectedMeta ? (
+          <div className="absolute bottom-3 left-3 right-3 sm:right-auto sm:max-w-md bg-white/95 backdrop-blur-sm border border-[#2478D4] rounded-lg p-3.5 shadow-md">
+            <div className="flex items-start justify-between gap-2">
+              <div>
+                <p className="text-xs font-bold text-[#142B49] flex items-center gap-1.5">
+                  <Info className="w-3.5 h-3.5 text-[#2478D4]" />
+                  {selectedMeta.label}
+                </p>
+                {selectedNodeName && (
+                  <p className="text-[10px] font-mono text-[#4B607F] mt-0.5">
+                    CAD Node: {selectedNodeName}
+                  </p>
+                )}
+              </div>
+              <span className="text-[10px] font-semibold px-2 py-0.5 rounded bg-[#E9F3FF] text-[#2478D4]">
+                {selectedMeta.material}
+              </span>
+            </div>
+            <p className="text-xs text-[#4B607F] mt-1.5 leading-relaxed">
+              {selectedMeta.description}
+            </p>
+          </div>
+        ) : (
+          <div className="pointer-events-none absolute bottom-3 left-3 px-2.5 py-1 rounded bg-white/90 border border-[#DCE4EE] text-[11px] text-[#4B607F]">
+            98-Part CAD Assembly • Drag to orbit • Scroll to zoom • Click any component to inspect
+          </div>
+        )}
+      </div>
+
+      {/* Component Selector Strip (Accessible, Zero Root-Unmount Conflict) */}
+      <div className="flex flex-wrap items-center gap-1.5">
+        {(Object.keys(COMPONENT_CATALOG) as ComponentCategory[]).map((key) => {
+          const active = selectedCategory === key;
+          return (
+            <button
+              key={key}
+              type="button"
+              onClick={() => {
+                setSelectedCategory(active ? null : key);
+                setSelectedNodeName(null);
+              }}
+              className={`px-2.5 py-1 rounded-md text-xs font-medium border transition-colors ${
+                active
+                  ? "bg-[#2478D4] text-white border-[#2478D4]"
+                  : "bg-white text-[#4B607F] border-[#DCE4EE] hover:border-[#2478D4] hover:text-[#142B49]"
+              }`}
+            >
+              {COMPONENT_CATALOG[key].label}
+            </button>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+useGLTF.preload(MODEL_URL);
