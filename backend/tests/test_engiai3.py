@@ -372,10 +372,19 @@ def test_real_uploaded_demo_pdfs_accuracy():
     assert len(pairs) == len(set(pairs))
     assert not any(c["vendor_name"] == "Vendor A" and c["parameter_name"] == "Minimum Efficiency" for c in clars)
 
-    # TBE PDF opens cleanly
+    # TBE PDF opens cleanly and shows PENDING ENGINEERING APPROVAL while pending reviews exist
     tbe_pdf = client.get(f"/api/v1/projects/{pid}/reports/tbe/pdf")
     assert tbe_pdf.status_code == 200
     assert tbe_pdf.content.startswith(b"%PDF-")
+    tbe_doc = pymupdf.open(stream=tbe_pdf.content, filetype="pdf")
+    assert len(tbe_doc) >= 4
+    first_page_txt = tbe_doc[0].get_text()
+    assert "PENDING ENGINEERING APPROVAL" in first_page_txt
+    tbe_doc.close()
+
+    # Every evaluation result links to source_reference
+    for r in tbe_data["results"]:
+        assert r["source_reference"]
 
 
 def test_pressure_basis_not_silently_mixed():

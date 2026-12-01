@@ -235,7 +235,8 @@ class MDSItem(Base):
     unit = Column(String(60), nullable=True)
     normalized_value = Column(Float, nullable=True)
     normalized_unit = Column(String(60), nullable=True)
-    criticality = Column(String(30), nullable=False, default="Mandatory")  # Mandatory, Desired, Optional
+    criticality = Column(String(30), nullable=False, default="Mandatory")  # Mandatory, Desired, Optional, Informational, Illustrative
+    comparison_operator = Column(String(40), nullable=False, default="TOLERANCE")  # EXACT_MATCH, MINIMUM_VALUE, MAXIMUM_VALUE, RANGE, TOLERANCE, MATERIAL_EQUIVALENCE, TEXT_MATCH, ENGINEER_REVIEW
     source_document_id = Column(Integer, ForeignKey("documents.id"), nullable=True)
     source_page = Column(Integer, nullable=True, default=1)
     approved = Column(Boolean, default=False)
@@ -332,7 +333,9 @@ class ComplianceResult(Base):
     deviation_type = Column(String(30), nullable=True)  # Minor, Major, Critical
     undeclared_deviation = Column(Boolean, default=False)
     score_awarded = Column(Float, default=0.0)
+    deducted_points = Column(Float, default=0.0)
     max_score = Column(Float, default=1.0)
+    source_reference = Column(String(255), nullable=True)
     explanation = Column(Text, nullable=True)
     overridden = Column(Boolean, default=False)
     override_reason = Column(Text, nullable=True)
@@ -361,7 +364,8 @@ class ClarificationQuestion(Base):
     evidence_reference = Column(String(255), nullable=True)
     clarification_type = Column(String(40), nullable=False, default="Technical")  # Technical | Document-Control
     suggested_question = Column(Text, nullable=False)
-    review_status = Column(String(40), nullable=False, default="Draft")  # Draft, Reviewed, Sent, Responded, Resolved
+    review_status = Column(String(40), nullable=False, default="Draft")  # Draft, Reviewed, Sent, Responded, Resolved, Not Applicable
+    not_applicable_reason = Column(Text, nullable=True)
     created_at = Column(DateTime, default=utc_now)
 
 

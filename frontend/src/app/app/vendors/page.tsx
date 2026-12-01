@@ -74,7 +74,7 @@ interface ClarificationItem {
   review_status: string;
 }
 
-const CLARIFICATION_STATUSES = ["Draft", "Reviewed", "Sent", "Responded", "Resolved"];
+const CLARIFICATION_STATUSES = ["Draft", "Reviewed", "Sent", "Responded", "Resolved", "Not Applicable"];
 
 function StatusPill({ status, devType }: { status: string; devType?: string | null }) {
   if (status === "Compliant") {
@@ -220,9 +220,15 @@ export default function VendorTBEPage() {
     review_status?: string,
     suggested_question?: string
   ) => {
+    let not_applicable_reason: string | undefined;
+    if (review_status === "Not Applicable") {
+      const reason = window.prompt("Provide engineering explanation for marking Not Applicable:");
+      if (!reason) return;
+      not_applicable_reason = reason;
+    }
     await apiFetch(`/clarifications/${id}`, {
       method: "PATCH",
-      body: JSON.stringify({ review_status, suggested_question }),
+      body: JSON.stringify({ review_status, suggested_question, not_applicable_reason }),
     });
     await loadAll();
   };

@@ -268,8 +268,11 @@ def run_tbe_comparison(db: Session, project_id: int) -> ComparisonRun:
         doc_warnings = 0
 
         for mds in mds_items:
-            is_doc_ctrl = mds.parameter_key in DOCUMENT_CONTROL_KEYS
-            param_category = "Document-Control" if is_doc_ctrl else "Technical"
+            is_doc_ctrl = (
+                mds.parameter_key in DOCUMENT_CONTROL_KEYS
+                or mds.criticality in ("Informational", "Illustrative")
+            )
+            param_category = "Document-Control" if mds.parameter_key in DOCUMENT_CONTROL_KEYS else ("Informational" if is_doc_ctrl else "Technical")
 
             # Match NPSHa in MDS against NPSHr in Vendor Offer
             if mds.parameter_key == "npsh_available":
@@ -310,6 +313,9 @@ def run_tbe_comparison(db: Session, project_id: int) -> ComparisonRun:
 
                 total_awarded += awarded
 
+            deducted = round(max_pts - awarded, 2) if not is_doc_ctrl else 0.0
+            src_ref = f"Vendor Offer p.{vp.source_page}" if vp else "Omitted in Offer"
+
             res = ComplianceResult(
                 comparison_run_id=run.id,
                 project_id=project_id,
@@ -326,7 +332,9 @@ def run_tbe_comparison(db: Session, project_id: int) -> ComparisonRun:
                 deviation_type=dev_type,
                 undeclared_deviation=undeclared,
                 score_awarded=round(awarded, 2),
+                deducted_points=deducted,
                 max_score=round(max_pts, 2),
+                source_reference=src_ref,
                 explanation=explanation,
             )
             db.add(res)
@@ -367,12 +375,15 @@ def run_tbe_comparison(db: Session, project_id: int) -> ComparisonRun:
                     )
 
         pct = round((total_awarded / total_max) * 100.0, 1) if total_max > 0 else 0.0
+        eval_status = "Incomplete (Missing Mandatory Data)" if counts["Missing"] > 0 else "Complete"
         vendor_scores[vendor.name] = {
             "vendor_id": vendor.id,
             "vendor_name": vendor.name,
             "score_pct": pct,
             "awarded": round(total_awarded, 2),
+            "deducted": round(total_max - total_awarded, 2),
             "max_score": round(total_max, 2),
+            "evaluation_status": eval_status,
             "hard_failed": hard_failed,
             "counts": counts,
             "doc_control_warnings": doc_warnings,

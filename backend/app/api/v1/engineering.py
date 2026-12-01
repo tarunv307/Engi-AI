@@ -129,6 +129,7 @@ class MDSItemPayload(BaseModel):
     required_value: str
     unit: Optional[str] = None
     criticality: str = "Mandatory"
+    comparison_operator: str = "TOLERANCE"
     source_document_id: Optional[int] = None
     source_page: Optional[int] = 1
     engineer_comment: Optional[str] = None
@@ -222,13 +223,38 @@ def generate_mds_from_extractions(
     db.add(mds_ver)
     db.flush()
 
+    from app.services.tbe import DOCUMENT_CONTROL_KEYS
+
     seen_keys = set()
     for p in params:
         if p.parameter_key in seen_keys:
             continue
         seen_keys.add(p.parameter_key)
         ev = db.query(ParameterEvidence).filter(ParameterEvidence.parameter_id == p.id).first()
-        group = "Materials & Construction" if "material" in p.parameter_key or "seal" in p.parameter_key else "Operating Conditions"
+        is_doc_ctrl = p.parameter_key in DOCUMENT_CONTROL_KEYS
+        if is_doc_ctrl:
+            group = "Document Control & Identification"
+        elif "material" in p.parameter_key or "seal" in p.parameter_key:
+            group = "Materials & Construction"
+        else:
+            group = "Operating Conditions"
+
+        if "illustrative" in (p.notes or "").lower() or "illustrative" in (p.value or "").lower() or p.parameter_key == "quantity":
+            crit = "Illustrative"
+        elif is_doc_ctrl:
+            crit = "Informational"
+        else:
+            crit = "Mandatory"
+
+        if p.parameter_key in ("minimum_efficiency", "npsh_available"):
+            op = "MINIMUM_VALUE"
+        elif p.parameter_key in ("casing_material", "impeller_material"):
+            op = "MATERIAL_EQUIVALENCE"
+        elif p.numeric_value is not None:
+            op = "TOLERANCE"
+        else:
+            op = "TEXT_MATCH"
+
         db.add(
             MDSItem(
                 mds_version_id=mds_ver.id,
@@ -240,7 +266,8 @@ def generate_mds_from_extractions(
                 unit=p.original_unit,
                 normalized_value=p.normalized_value,
                 normalized_unit=p.normalized_unit,
-                criticality="Mandatory",
+                criticality=crit,
+                comparison_operator=op,
                 source_document_id=p.document_id,
                 source_page=ev.page_number if ev else 1,
                 approved=False,
@@ -285,6 +312,7 @@ def get_mds(
                 "normalized_value": i.normalized_value,
                 "normalized_unit": i.normalized_unit,
                 "criticality": i.criticality,
+                "comparison_operator": i.comparison_operator,
                 "source_document_id": i.source_document_id,
                 "source_page": i.source_page,
                 "approved": i.approved,
@@ -330,6 +358,7 @@ def save_mds_items(
                 normalized_value=norm_val,
                 normalized_unit=norm_unit,
                 criticality=item.criticality,
+                comparison_operator=item.comparison_operator,
                 source_document_id=item.source_document_id,
                 source_page=item.source_page or 1,
                 approved=False,

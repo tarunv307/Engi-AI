@@ -175,16 +175,29 @@ def generate_engineering_pdf(db: Session, project_id: int, report_type: str) -> 
 
     doc_no = f"ENGIAI-{project.code}-{report_type.upper()}-001"
     rev_str = f"Rev {mds_ver.version_number}" if mds_ver else "Rev 0"
-    approval_status = (
-        "Approved"
-        if mds_ver and mds_ver.status == "Locked"
-        else ("Under Review" if mds_ver and mds_ver.status == "Draft" else "Draft")
-    )
 
     docs = db.query(Document).filter(Document.project_id == project_id).all()
     docs_map = {d.id: d.filename for d in docs}
     ext_params = db.query(ExtractedParameter).filter(ExtractedParameter.project_id == project_id).all()
     ext_by_key = {p.parameter_key: p for p in ext_params}
+
+    missing_cnt = sum(1 for p in ext_params if p.review_status == "Missing")
+    verified_cnt = sum(1 for p in ext_params if p.review_status in ("Approved", "Engineer Verified"))
+    pending_cnt = sum(1 for p in ext_params if p.review_status in ("AI Extracted", "Needs Review", "Pending"))
+
+    # Genuine approval check: never show Approved if pending reviews remain or no ApprovalRecord exists
+    is_genuinely_approved = (
+        mds_ver is not None
+        and mds_ver.status == "Locked"
+        and approval_rec is not None
+        and approval_rec.decision == "Approved"
+        and pending_cnt == 0
+    )
+    approval_status = (
+        "Approved"
+        if is_genuinely_approved
+        else "PENDING ENGINEERING APPROVAL"
+    )
 
     val_run = (
         db.query(ValidationRun)
@@ -244,32 +257,30 @@ def generate_engineering_pdf(db: Session, project_id: int, report_type: str) -> 
         [_p("Revision", st["cell_bold"]), _p(rev_str, st["cell"])],
         [_p("Approval Status", st["cell_bold"]), _p(approval_status, st["cell"])],
         [_p("Generated Date", st["cell_bold"]), _p(now_str, st["cell"])],
-        [_p("Prepared By", st["cell_bold"]), _p("EngiAI Document Intelligence & Project Engineer", st["cell"])],
+        [_p("Prepared By", st["cell_bold"]), _p("EngiAI System (Draft Generation)", st["cell"])],
         [
             _p("Reviewed / Approved By", st["cell_bold"]),
             _p(
                 f"{approval_rec.approver_name} ({approval_rec.approver_role})"
-                if approval_rec
-                else "Pending Authorized Engineer Sign-Off",
+                if is_genuinely_approved and approval_rec
+                else "PENDING ENGINEERING APPROVAL",
                 st["cell"],
             ),
         ],
     ]
     story.append(_styled_table(ctrl_rows, [usable_w * 0.32, usable_w * 0.68]))
-    story.append(Spacer(1, 8 * mm))
+    story.append(Spacer(1, 6 * mm))
 
     # --- EXECUTIVE SUMMARY ---
     story.append(Paragraph("Executive Summary", st["h2"]))
-    missing_cnt = sum(1 for i in val_issues if i.severity == "Missing" and not i.overridden)
+    val_missing_cnt = sum(1 for i in val_issues if i.severity == "Missing" and not i.overridden)
     conflict_cnt = sum(1 for i in val_issues if i.severity == "Conflict" and not i.overridden)
-    verified_cnt = sum(1 for p in ext_params if p.review_status in ("Approved", "Engineer Verified"))
-    pending_cnt = sum(1 for p in ext_params if p.review_status in ("AI Extracted", "Needs Review", "Pending"))
 
     exec_rows = [
         [_p("Metric", st["cell_hdr"]), _p("Count", st["cell_hdr"]), _p("Metric", st["cell_hdr"]), _p("Count", st["cell_hdr"])],
         [_p("Documents Processed", st["cell_bold"]), _p(len(docs), st["cell"]), _p("Extracted Parameters", st["cell_bold"]), _p(len(ext_params), st["cell"])],
         [_p("Engineer-Verified Fields", st["cell_bold"]), _p(verified_cnt, st["cell"]), _p("Pending Reviews", st["cell_bold"]), _p(pending_cnt, st["cell"])],
-        [_p("Missing Parameters", st["cell_bold"]), _p(missing_cnt, st["cell"]), _p("Conflicting Parameters", st["cell_bold"]), _p(conflict_cnt, st["cell"])],
+        [_p("Missing Parameters", st["cell_bold"]), _p(missing_cnt + val_missing_cnt, st["cell"]), _p("Conflicting Parameters", st["cell_bold"]), _p(conflict_cnt, st["cell"])],
     ]
     story.append(_styled_table(exec_rows, [usable_w * 0.30, usable_w * 0.20, usable_w * 0.30, usable_w * 0.20]))
     story.append(PageBreak())
@@ -481,8 +492,10 @@ def generate_engineering_pdf(db: Session, project_id: int, report_type: str) -> 
     elif report_type == "validation":
         add_validation_section()
     elif report_type in ("tbe", "vendor_comparison"):
+        add_mds_section()
+        story.append(PageBreak())
         add_tbe_section()
-        story.append(Spacer(1, 6 * mm))
+        story.append(PageBreak())
         add_deviations_section()
         story.append(Spacer(1, 6 * mm))
         add_clarifications_section()
@@ -504,18 +517,27 @@ def generate_engineering_pdf(db: Session, project_id: int, report_type: str) -> 
         add_clarifications_section()
 
     # --- APPROVAL & SIGNATURE BLOCK ---
-    story.append(Spacer(1, 10 * mm))
+    story.append(PageBreak())
     story.append(Paragraph("Engineering Review & Approval Sign-Off", st["h2"]))
+    if not is_genuinely_approved:
+        story.append(
+            Paragraph(
+                "STATUS: PENDING ENGINEERING APPROVAL — This report has not yet been formally approved by an authorized engineer.",
+                st["cell_bold"],
+            )
+        )
+        story.append(Spacer(1, 4 * mm))
+
     sig_rows = [
-        [_p("Role", st["cell_hdr"]), _p("Name", st["cell_hdr"]), _p("Designation", st["cell_hdr"]), _p("Date", st["cell_hdr"]), _p("Signature", st["cell_hdr"])],
-        [_p("Prepared By", st["cell_bold"]), _p("", st["cell"]), _p("Mechanical Engineer", st["cell"]), _p("", st["cell"]), _p("", st["cell"])],
-        [_p("Reviewed By", st["cell_bold"]), _p("", st["cell"]), _p("Lead Mechanical Engineer", st["cell"]), _p("", st["cell"]), _p("", st["cell"])],
+        [_p("Role", st["cell_hdr"]), _p("Name", st["cell_hdr"]), _p("Designation", st["cell_hdr"]), _p("Date", st["cell_hdr"]), _p("Signature / Status", st["cell_hdr"])],
+        [_p("Prepared By", st["cell_bold"]), _p("Pending", st["cell"]), _p("Mechanical Engineer", st["cell"]), _p("Pending", st["cell"]), _p("Pending", st["cell"])],
+        [_p("Reviewed By", st["cell_bold"]), _p("Pending", st["cell"]), _p("Lead Mechanical Engineer", st["cell"]), _p("Pending", st["cell"]), _p("Pending", st["cell"])],
         [
             _p("Approved By", st["cell_bold"]),
-            _p(approval_rec.approver_name if approval_rec else "", st["cell"]),
-            _p(approval_rec.approver_role if approval_rec else "Approving Authority", st["cell"]),
-            _p(approval_rec.created_at.strftime("%Y-%m-%d") if approval_rec else "", st["cell"]),
-            _p("Approved & Locked" if approval_status == "Approved" else "Pending", st["cell"]),
+            _p(approval_rec.approver_name if is_genuinely_approved and approval_rec else "Pending", st["cell"]),
+            _p(approval_rec.approver_role if is_genuinely_approved and approval_rec else "Approving Authority", st["cell"]),
+            _p(approval_rec.created_at.strftime("%Y-%m-%d") if is_genuinely_approved and approval_rec else "Pending", st["cell"]),
+            _p("Approved & Locked" if is_genuinely_approved else "PENDING ENGINEERING APPROVAL", st["cell"]),
         ],
     ]
     story.append(_styled_table(sig_rows, [usable_w * w for w in (0.16, 0.22, 0.24, 0.16, 0.22)]))

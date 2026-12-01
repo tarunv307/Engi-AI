@@ -28,6 +28,7 @@ interface MDSItem {
   normalized_value?: number | null;
   normalized_unit?: string | null;
   criticality: string;
+  comparison_operator?: string;
   source_page?: number | null;
   approved?: boolean;
 }
@@ -227,6 +228,8 @@ export default function MDSWorkspacePage() {
                         <option value="Mandatory">Mandatory</option>
                         <option value="Desired">Desired</option>
                         <option value="Optional">Optional</option>
+                        <option value="Informational">Informational</option>
+                        <option value="Illustrative">Illustrative</option>
                       </select>
                     </TableCell>
                   </TableRow>

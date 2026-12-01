@@ -32,8 +32,9 @@ class VendorCreate(BaseModel):
 
 
 class ClarificationDecision(BaseModel):
-    review_status: Optional[str] = None  # Draft | Reviewed | Sent | Responded | Resolved
+    review_status: Optional[str] = None  # Draft | Reviewed | Sent | Responded | Resolved | Not Applicable
     suggested_question: Optional[str] = None
+    not_applicable_reason: Optional[str] = None
 
 
 class VendorUpdate(BaseModel):
@@ -215,7 +216,9 @@ def get_comparison_results(
                 "deviation_type": r.deviation_type,
                 "undeclared_deviation": r.undeclared_deviation,
                 "score_awarded": r.score_awarded,
+                "deducted_points": r.deducted_points,
                 "max_score": r.max_score,
+                "source_reference": r.source_reference,
                 "explanation": r.explanation,
             }
             for r in results
@@ -257,6 +260,7 @@ def list_clarifications(
             "clarification_type": c.clarification_type,
             "suggested_question": c.suggested_question,
             "review_status": c.review_status,
+            "not_applicable_reason": c.not_applicable_reason,
         }
         for c in items
     ]
@@ -276,8 +280,15 @@ def decide_clarification(
         q.review_status = payload.review_status
     if payload.suggested_question is not None:
         q.suggested_question = payload.suggested_question
+    if payload.not_applicable_reason is not None:
+        q.not_applicable_reason = payload.not_applicable_reason
     db.commit()
-    return {"id": q.id, "review_status": q.review_status, "suggested_question": q.suggested_question}
+    return {
+        "id": q.id,
+        "review_status": q.review_status,
+        "suggested_question": q.suggested_question,
+        "not_applicable_reason": q.not_applicable_reason,
+    }
 
 
 @router.post("/assistant/query")
