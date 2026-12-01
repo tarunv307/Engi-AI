@@ -1,0 +1,16 @@
+node_modules/
+frontend/node_modules/
+frontend/.next/
+frontend/out/
+venv/
+backend/venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.env
+.env.local
+.env.*.local
+*.db
+*.sqlite
+backend/storage/
+.DS_Store

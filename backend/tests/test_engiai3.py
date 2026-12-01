@@ -1,0 +1,174 @@
+import io
+import os
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
+
+from fastapi.testclient import TestClient
+from app.main import app
+from app.services.units import normalize_unit
+
+client = TestClient(app)
+
+
+def _auth_headers(email: str, password: str = "TestPass@123", role: str = "Lead Engineer"):
+    reg = client.post(
+        "/api/v1/auth/register",
+        json={
+            "email": email,
+            "full_name": "Test Engineer",
+            "password": password,
+            "role_name": role,
+        },
+    )
+    if reg.status_code == 201:
+        return {"Authorization": f"Bearer {reg.json()['access_token']}"}
+    login = client.post("/api/v1/auth/login", json={"email": email, "password": password})
+    assert login.status_code == 200
+    return {"Authorization": f"Bearer {login.json()['access_token']}"}
+
+
+def test_unit_conversions():
+    assert normalize_unit("10", "bar") == (1000.0, "kPa")
+    assert normalize_unit("180", "m3/hr") == (50.0, "L/s")
+    assert normalize_unit("212", "°F") == (100.0, "°C")
+    assert normalize_unit("100", "hp") == (74.57, "kW")
+
+
+def test_rbac_and_full_pds_to_tbe_workflow():
+    lead_headers = _auth_headers("lead_test@engiai.io", role="Lead Engineer")
+    viewer_headers = _auth_headers("viewer_test@engiai.io", role="Viewer")
+
+    # 1. Create Project
+    proj = client.post(
+        "/api/v1/projects",
+        headers=lead_headers,
+        json={"code": f"PRJ-{int(time.time()*1000)}", "name": "API 610 Pump Test"},
+    )
+    assert proj.status_code == 200
+    pid = proj.json()["id"]
+
+    # Viewer cannot create project
+    forbidden = client.post(
+        "/api/v1/projects",
+        headers=viewer_headers,
+        json={"code": "PRJ-NO", "name": "Blocked"},
+    )
+    assert forbidden.status_code == 403
+
+    # 2. Upload PDS (missing operating_temperature on purpose to test Missing rule)
+    pds_bytes = (
+        b"Flow Rate: 180 m3/hr\n"
+        b"Differential Head: 125 m\n"
+        b"Discharge Pressure: 16 bar\n"
+        b"Casing Material: Carbon Steel\n"
+        b"Impeller Material: Stainless Steel 316\n"
+    )
+    up = client.post(
+        "/api/v1/documents/upload",
+        headers=lead_headers,
+        data={"project_id": str(pid), "category": "Process Data Sheet"},
+        files={"file": ("pds.txt", io.BytesIO(pds_bytes), "text/plain")},
+    )
+    assert up.status_code == 200
+    doc_id = up.json()["document_id"]
+    assert up.json()["deduplicated"] is False
+
+    # SHA-256 deduplication check
+    dup = client.post(
+        "/api/v1/documents/upload",
+        headers=lead_headers,
+        data={"project_id": str(pid), "category": "Process Data Sheet"},
+        files={"file": ("pds_copy.txt", io.BytesIO(pds_bytes), "text/plain")},
+    )
+    assert dup.status_code == 200
+    assert dup.json()["deduplicated"] is True
+
+    # 3. Trigger async processing (HTTP 202 + job_id)
+    proc = client.post(f"/api/v1/documents/{doc_id}/process", headers=lead_headers)
+    assert proc.status_code == 202
+    assert "job_id" in proc.json()
+
+    # Wait briefly for BackgroundTasks to finish in TestClient
+    ext = client.get(f"/api/v1/documents/{doc_id}/extractions", headers=lead_headers)
+    assert ext.status_code == 200
+    assert len(ext.json()) >= 4
+
+    # 4. Upload conflicting Spec (Discharge Pressure = 20 bar vs 16 bar)
+    spec_bytes = b"Discharge Pressure: 20 bar\nOperating Temperature: 85 C\n"
+    spec_up = client.post(
+        "/api/v1/documents/upload",
+        headers=lead_headers,
+        data={"project_id": str(pid), "category": "Project Specification"},
+        files={"file": ("spec.txt", io.BytesIO(spec_bytes), "text/plain")},
+    )
+    assert spec_up.status_code == 200
+    client.post(f"/api/v1/documents/{spec_up.json()['document_id']}/process", headers=lead_headers)
+
+    val_res = client.get(f"/api/v1/projects/{pid}/validations", headers=lead_headers)
+    assert val_res.status_code == 200
+    severities = [i["severity"] for i in val_res.json()["issues"]]
+    assert "Conflict" in severities
+
+    # 5. Generate & Approve MDS
+    gen = client.post(f"/api/v1/mds/{pid}/generate", headers=lead_headers)
+    assert gen.status_code == 200
+    app_mds = client.post(f"/api/v1/mds/{pid}/approve", headers=lead_headers)
+    assert app_mds.status_code == 200
+    assert app_mds.json()["status"] == "Locked"
+
+    # 6. Register Vendor A (compliant) & Vendor B (deviating + missing)
+    va = client.post("/api/v1/vendors", headers=lead_headers, json={"project_id": pid, "name": "Vendor A"}).json()
+    vb = client.post("/api/v1/vendors", headers=lead_headers, json={"project_id": pid, "name": "Vendor B"}).json()
+
+    va_offer = (
+        b"Flow Rate: 50 L/s\n"
+        b"Differential Head: 125 m\n"
+        b"Discharge Pressure: 1600 kPa\n"
+        b"Casing Material: Carbon Steel\n"
+        b"Impeller Material: SS316\n"
+        b"Operating Temperature: 85 C\n"
+    )
+    vb_offer = (
+        b"Flow Rate: 150 m3/hr\n"
+        b"Differential Head: 125 m\n"
+        b"Discharge Pressure: 12 bar\n"
+    )
+    va_doc = client.post(
+        "/api/v1/documents/upload",
+        headers=lead_headers,
+        data={"project_id": str(pid), "category": "Vendor Technical Offer", "vendor_id": str(va["id"])},
+        files={"file": ("va.txt", io.BytesIO(va_offer), "text/plain")},
+    ).json()
+    client.post(f"/api/v1/documents/{va_doc['document_id']}/process", headers=lead_headers)
+
+    vb_doc = client.post(
+        "/api/v1/documents/upload",
+        headers=lead_headers,
+        data={"project_id": str(pid), "category": "Vendor Technical Offer", "vendor_id": str(vb["id"])},
+        files={"file": ("vb.txt", io.BytesIO(vb_offer), "text/plain")},
+    ).json()
+    client.post(f"/api/v1/documents/{vb_doc['document_id']}/process", headers=lead_headers)
+
+    # 7. Run TBE Comparison
+    comp = client.post(f"/api/v1/comparisons/run/{pid}", headers=lead_headers)
+    assert comp.status_code == 200
+    data = comp.json()
+    assert len(data["ranking"]) == 2
+    assert data["ranking"][0]["vendor_name"] == "Vendor A"
+    assert len(data["deviations"]) > 0
+
+    # 8. Clarifications auto-generated & Assistant query
+    clars = client.get(f"/api/v1/projects/{pid}/clarifications", headers=lead_headers)
+    assert clars.status_code == 200
+    assert len(clars.json()) > 0
+
+    ai_res = client.post(
+        "/api/v1/assistant/query",
+        headers=lead_headers,
+        json={"project_id": pid, "question": "Show discharge pressure evidence"},
+    )
+    assert ai_res.status_code == 200
+    assert "retrieved_evidence" in ai_res.json()
+    assert "deterministic_validation" in ai_res.json()

@@ -1,0 +1,330 @@
+from typing import List, Optional
+from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel
+from sqlalchemy.orm import Session
+
+from app.core.database import get_db
+from app.core.security import get_current_user, require_roles
+from app.models import (
+    ApprovalRecord,
+    AuditEvent,
+    ExtractedParameter,
+    MDSItem,
+    MDSVersion,
+    ParameterEvidence,
+    User,
+    ValidationIssue,
+    ValidationRun,
+)
+from app.services.units import normalize_unit
+from app.services.validation import run_deterministic_validation
+
+router = APIRouter(tags=["Validation & MDS"])
+
+
+@router.post("/validations/run/{project_id}")
+def trigger_validation(
+    project_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    run = run_deterministic_validation(db, project_id=project_id, triggered_by_id=current_user.id)
+    issues = db.query(ValidationIssue).filter(ValidationIssue.validation_run_id == run.id).all()
+    return {
+        "validation_run_id": run.id,
+        "total_checks": run.total_checks,
+        "passed_checks": run.passed_checks,
+        "issue_count": run.issue_count,
+        "issues": [
+            {
+                "id": i.id,
+                "rule_id": i.rule_id,
+                "parameter_key": i.parameter_key,
+                "severity": i.severity,
+                "input_values": i.input_values,
+                "expected_criteria": i.expected_criteria,
+                "explanation": i.explanation,
+                "overridden": i.overridden,
+                "override_reason": i.override_reason,
+            }
+            for i in issues
+        ],
+    }
+
+
+@router.get("/projects/{project_id}/validations")
+def get_latest_validations(
+    project_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    run = (
+        db.query(ValidationRun)
+        .filter(ValidationRun.project_id == project_id)
+        .order_by(ValidationRun.created_at.desc())
+        .first()
+    )
+    if not run:
+        return {"validation_run_id": None, "issues": []}
+    issues = db.query(ValidationIssue).filter(ValidationIssue.validation_run_id == run.id).all()
+    return {
+        "validation_run_id": run.id,
+        "total_checks": run.total_checks,
+        "passed_checks": run.passed_checks,
+        "issue_count": run.issue_count,
+        "issues": [
+            {
+                "id": i.id,
+                "rule_id": i.rule_id,
+                "parameter_key": i.parameter_key,
+                "severity": i.severity,
+                "input_values": i.input_values,
+                "expected_criteria": i.expected_criteria,
+                "explanation": i.explanation,
+                "overridden": i.overridden,
+                "override_reason": i.override_reason,
+            }
+            for i in issues
+        ],
+    }
+
+
+class OverrideRequest(BaseModel):
+    reason: str
+
+
+@router.post("/validations/issues/{issue_id}/override")
+def override_validation_issue(
+    issue_id: int,
+    payload: OverrideRequest,
+    current_user: User = Depends(require_roles(["Administrator", "Lead Engineer", "Mechanical Engineer"])),
+    db: Session = Depends(get_db),
+):
+    issue = db.query(ValidationIssue).filter(ValidationIssue.id == issue_id).first()
+    if not issue:
+        raise HTTPException(status_code=404, detail="Validation issue not found")
+    issue.overridden = True
+    issue.override_reason = payload.reason
+    issue.overridden_by_id = current_user.id
+    db.add(
+        AuditEvent(
+            project_id=issue.project_id,
+            actor_id=current_user.id,
+            actor_email=current_user.email,
+            actor_role=current_user.role_name,
+            action="VALIDATION_OVERRIDDEN",
+            entity_type="ValidationIssue",
+            entity_id=issue.id,
+            details=f"Overrode {issue.parameter_key}: {payload.reason}",
+        )
+    )
+    db.commit()
+    return {"status": "overridden", "id": issue.id}
+
+
+class MDSItemPayload(BaseModel):
+    parameter_group: str = "Operating Conditions"
+    parameter_key: str
+    parameter_name: str
+    required_value: str
+    unit: Optional[str] = None
+    criticality: str = "Mandatory"
+    source_document_id: Optional[int] = None
+    source_page: Optional[int] = 1
+    engineer_comment: Optional[str] = None
+
+
+@router.post("/mds/{project_id}/generate")
+def generate_mds_from_extractions(
+    project_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    params = (
+        db.query(ExtractedParameter)
+        .filter(ExtractedParameter.project_id == project_id)
+        .all()
+    )
+    if not params:
+        raise HTTPException(status_code=400, detail="No extracted parameters found for project")
+
+    latest = (
+        db.query(MDSVersion)
+        .filter(MDSVersion.project_id == project_id)
+        .order_by(MDSVersion.version_number.desc())
+        .first()
+    )
+    next_ver = (latest.version_number + 1) if latest else 1
+    mds_ver = MDSVersion(
+        project_id=project_id,
+        version_number=next_ver,
+        status="Draft",
+        created_by_id=current_user.id,
+    )
+    db.add(mds_ver)
+    db.flush()
+
+    seen_keys = set()
+    for p in params:
+        if p.parameter_key in seen_keys:
+            continue
+        seen_keys.add(p.parameter_key)
+        ev = db.query(ParameterEvidence).filter(ParameterEvidence.parameter_id == p.id).first()
+        group = "Materials & Construction" if "material" in p.parameter_key or "seal" in p.parameter_key else "Operating Conditions"
+        db.add(
+            MDSItem(
+                mds_version_id=mds_ver.id,
+                project_id=project_id,
+                parameter_group=group,
+                parameter_key=p.parameter_key,
+                parameter_name=p.parameter_name,
+                required_value=p.value,
+                unit=p.original_unit,
+                normalized_value=p.normalized_value,
+                normalized_unit=p.normalized_unit,
+                criticality="Mandatory",
+                source_document_id=p.document_id,
+                source_page=ev.page_number if ev else 1,
+                approved=False,
+            )
+        )
+
+    db.commit()
+    return {"mds_version_id": mds_ver.id, "version_number": next_ver, "status": "Draft"}
+
+
+@router.get("/mds/{project_id}")
+def get_mds(
+    project_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    versions = (
+        db.query(MDSVersion)
+        .filter(MDSVersion.project_id == project_id)
+        .order_by(MDSVersion.version_number.desc())
+        .all()
+    )
+    if not versions:
+        return {"versions": [], "active_version": None, "items": []}
+
+    active = versions[0]
+    items = db.query(MDSItem).filter(MDSItem.mds_version_id == active.id).all()
+    return {
+        "versions": [
+            {"id": v.id, "version_number": v.version_number, "status": v.status, "created_at": v.created_at.isoformat()}
+            for v in versions
+        ],
+        "active_version": {"id": active.id, "version_number": active.version_number, "status": active.status},
+        "items": [
+            {
+                "id": i.id,
+                "parameter_group": i.parameter_group,
+                "parameter_key": i.parameter_key,
+                "parameter_name": i.parameter_name,
+                "required_value": i.required_value,
+                "unit": i.unit,
+                "normalized_value": i.normalized_value,
+                "normalized_unit": i.normalized_unit,
+                "criticality": i.criticality,
+                "source_document_id": i.source_document_id,
+                "source_page": i.source_page,
+                "approved": i.approved,
+                "engineer_comment": i.engineer_comment,
+            }
+            for i in items
+        ],
+    }
+
+
+@router.put("/mds/{project_id}/items")
+def save_mds_items(
+    project_id: int,
+    items: List[MDSItemPayload],
+    current_user: User = Depends(require_roles(["Administrator", "Lead Engineer", "Mechanical Engineer"])),
+    db: Session = Depends(get_db),
+):
+    active = (
+        db.query(MDSVersion)
+        .filter(MDSVersion.project_id == project_id)
+        .order_by(MDSVersion.version_number.desc())
+        .first()
+    )
+    if not active or active.status == "Locked":
+        next_ver = (active.version_number + 1) if active else 1
+        active = MDSVersion(project_id=project_id, version_number=next_ver, status="Draft", created_by_id=current_user.id)
+        db.add(active)
+        db.flush()
+    else:
+        db.query(MDSItem).filter(MDSItem.mds_version_id == active.id).delete()
+
+    for item in items:
+        norm_val, norm_unit = normalize_unit(item.required_value, item.unit)
+        db.add(
+            MDSItem(
+                mds_version_id=active.id,
+                project_id=project_id,
+                parameter_group=item.parameter_group,
+                parameter_key=item.parameter_key,
+                parameter_name=item.parameter_name,
+                required_value=item.required_value,
+                unit=item.unit,
+                normalized_value=norm_val,
+                normalized_unit=norm_unit,
+                criticality=item.criticality,
+                source_document_id=item.source_document_id,
+                source_page=item.source_page or 1,
+                approved=False,
+                engineer_comment=item.engineer_comment,
+            )
+        )
+    db.commit()
+    return {"mds_version_id": active.id, "version_number": active.version_number}
+
+
+@router.post("/mds/{project_id}/approve")
+def approve_mds_version(
+    project_id: int,
+    current_user: User = Depends(require_roles(["Administrator", "Lead Engineer", "Reviewer"])),
+    db: Session = Depends(get_db),
+):
+    active = (
+        db.query(MDSVersion)
+        .filter(MDSVersion.project_id == project_id)
+        .order_by(MDSVersion.version_number.desc())
+        .first()
+    )
+    if not active:
+        raise HTTPException(status_code=404, detail="No MDS version found")
+
+    items = db.query(MDSItem).filter(MDSItem.mds_version_id == active.id).all()
+    for item in items:
+        item.approved = True
+    active.status = "Locked"
+
+    db.add(
+        ApprovalRecord(
+            project_id=project_id,
+            entity_type="MDSVersion",
+            entity_id=active.id,
+            decision="Approved",
+            approver_id=current_user.id,
+            approver_name=current_user.full_name,
+            approver_role=current_user.role_name,
+            comments=f"MDS v{active.version_number} approved and locked for procurement.",
+        )
+    )
+    db.add(
+        AuditEvent(
+            project_id=project_id,
+            actor_id=current_user.id,
+            actor_email=current_user.email,
+            actor_role=current_user.role_name,
+            action="MDS_APPROVED",
+            entity_type="MDSVersion",
+            entity_id=active.id,
+            details=f"Approved MDS v{active.version_number} ({len(items)} fields)",
+        )
+    )
+    db.commit()
+    return {"status": "Locked", "version_number": active.version_number}

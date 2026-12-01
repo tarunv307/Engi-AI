@@ -1,0 +1,75 @@
+@import "tailwindcss";
+@import "tw-animate-css";
+@import "shadcn/tailwind.css";
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --font-sans: var(--font-inter);
+  --font-heading: var(--font-manrope);
+  --color-ring: var(--ring);
+  --color-input: var(--input);
+  --color-border: var(--border);
+  --color-destructive: var(--destructive);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-accent: var(--accent);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-muted: var(--muted);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-secondary: var(--secondary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-primary: var(--primary);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-popover: var(--popover);
+  --color-card-foreground: var(--card-foreground);
+  --color-card: var(--card);
+  --radius-sm: calc(var(--radius) * 0.6);
+  --radius-md: calc(var(--radius) * 0.8);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) * 1.4);
+}
+
+:root {
+  --background: #F7F9FC;
+  --foreground: #142B49;
+  --card: #FFFFFF;
+  --card-foreground: #142B49;
+  --popover: #FFFFFF;
+  --popover-foreground: #142B49;
+  --primary: #2478D4;
+  --primary-foreground: #FFFFFF;
+  --secondary: #E9F3FF;
+  --secondary-foreground: #142B49;
+  --muted: #EEF2F7;
+  --muted-foreground: #4B607F;
+  --accent: #E9F3FF;
+  --accent-foreground: #142B49;
+  --destructive: #D64545;
+  --border: #DCE4EE;
+  --input: #DCE4EE;
+  --ring: #2478D4;
+  --radius: 0.5rem;
+}
+
+@layer base {
+  * {
+    border-color: var(--border);
+  }
+  body {
+    background-color: #F7F9FC;
+    color: #142B49;
+  }
+}
+
+.tech-grid-bg {
+  background-image:
+    linear-gradient(to right, rgba(36, 120, 212, 0.06) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(36, 120, 212, 0.06) 1px, transparent 1px);
+  background-size: 32px 32px;
+}
+
+@media print {
+  body {
+    background: #FFFFFF !important;
+  }
+}

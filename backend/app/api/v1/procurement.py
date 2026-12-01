@@ -1,0 +1,268 @@
+import os
+from typing import Optional
+from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel
+from sqlalchemy.orm import Session
+
+from app.core.config import get_settings
+from app.core.database import get_db
+from app.core.security import get_current_user, require_roles
+from app.models import (
+    AuditEvent,
+    ClarificationQuestion,
+    ComparisonRun,
+    ComplianceResult,
+    DeviationRegister,
+    DocumentPage,
+    ExtractedParameter,
+    User,
+    ValidationIssue,
+    Vendor,
+)
+from app.services.tbe import run_tbe_comparison
+
+router = APIRouter(tags=["Vendors, TBE & AI Assistant"])
+
+
+class VendorCreate(BaseModel):
+    project_id: int
+    name: str
+    contact_name: Optional[str] = None
+    contact_email: Optional[str] = None
+
+
+class ClarificationDecision(BaseModel):
+    review_status: str  # Approved | Rejected
+
+
+class AssistantQuery(BaseModel):
+    project_id: int
+    question: str
+
+
+@router.get("/projects/{project_id}/vendors")
+def list_vendors(
+    project_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    vendors = db.query(Vendor).filter(Vendor.project_id == project_id).all()
+    return [
+        {
+            "id": v.id,
+            "name": v.name,
+            "contact_name": v.contact_name,
+            "contact_email": v.contact_email,
+        }
+        for v in vendors
+    ]
+
+
+@router.post("/vendors")
+def create_vendor(
+    payload: VendorCreate,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    v = Vendor(
+        project_id=payload.project_id,
+        name=payload.name,
+        contact_name=payload.contact_name,
+        contact_email=payload.contact_email,
+    )
+    db.add(v)
+    db.commit()
+    db.refresh(v)
+    return {"id": v.id, "name": v.name, "project_id": v.project_id}
+
+
+@router.post("/comparisons/run/{project_id}")
+def run_comparison(
+    project_id: int,
+    current_user: User = Depends(require_roles(["Administrator", "Lead Engineer", "Mechanical Engineer", "Procurement Officer"])),
+    db: Session = Depends(get_db),
+):
+    try:
+        run = run_tbe_comparison(db, project_id=project_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    db.add(
+        AuditEvent(
+            project_id=project_id,
+            actor_id=current_user.id,
+            actor_email=current_user.email,
+            actor_role=current_user.role_name,
+            action="TBE_COMPARISON_RUN",
+            entity_type="ComparisonRun",
+            entity_id=run.id,
+            details=f"Executed TBE Comparison Run #{run.id}",
+        )
+    )
+    db.commit()
+    return get_comparison_results(project_id, current_user, db)
+
+
+@router.get("/comparisons/{project_id}/latest")
+def get_comparison_results(
+    project_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    run = (
+        db.query(ComparisonRun)
+        .filter(ComparisonRun.project_id == project_id)
+        .order_by(ComparisonRun.created_at.desc())
+        .first()
+    )
+    if not run:
+        return {"comparison_run_id": None, "ranking": [], "results": [], "deviations": []}
+
+    results = (
+        db.query(ComplianceResult)
+        .filter(ComplianceResult.comparison_run_id == run.id)
+        .all()
+    )
+    deviations = (
+        db.query(DeviationRegister)
+        .filter(DeviationRegister.comparison_run_id == run.id)
+        .all()
+    )
+    return {
+        "comparison_run_id": run.id,
+        "ranking": (run.summary_json or {}).get("ranking", []),
+        "results": [
+            {
+                "id": r.id,
+                "vendor_name": r.vendor_name,
+                "parameter_key": r.parameter_key,
+                "parameter_name": r.parameter_name,
+                "required_value": r.required_value,
+                "offered_value": r.offered_value,
+                "criticality": r.criticality,
+                "status": r.status,
+                "deviation_type": r.deviation_type,
+                "undeclared_deviation": r.undeclared_deviation,
+                "score_awarded": r.score_awarded,
+                "max_score": r.max_score,
+                "explanation": r.explanation,
+            }
+            for r in results
+        ],
+        "deviations": [
+            {
+                "id": d.id,
+                "vendor_name": d.vendor_name,
+                "parameter_name": d.parameter_name,
+                "severity": d.severity,
+                "description": d.description,
+            }
+            for d in deviations
+        ],
+    }
+
+
+@router.get("/projects/{project_id}/clarifications")
+def list_clarifications(
+    project_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    items = (
+        db.query(ClarificationQuestion)
+        .filter(ClarificationQuestion.project_id == project_id)
+        .order_by(ClarificationQuestion.created_at.desc())
+        .all()
+    )
+    return [
+        {
+            "id": c.id,
+            "vendor_name": c.vendor_name,
+            "parameter_name": c.parameter_name,
+            "original_requirement": c.original_requirement,
+            "submitted_value": c.submitted_value,
+            "issue_description": c.issue_description,
+            "evidence_reference": c.evidence_reference,
+            "suggested_question": c.suggested_question,
+            "review_status": c.review_status,
+        }
+        for c in items
+    ]
+
+
+@router.patch("/clarifications/{question_id}")
+def decide_clarification(
+    question_id: int,
+    payload: ClarificationDecision,
+    current_user: User = Depends(require_roles(["Administrator", "Lead Engineer", "Mechanical Engineer"])),
+    db: Session = Depends(get_db),
+):
+    q = db.query(ClarificationQuestion).filter(ClarificationQuestion.id == question_id).first()
+    if not q:
+        raise HTTPException(status_code=404, detail="Clarification question not found")
+    q.review_status = payload.review_status
+    db.commit()
+    return {"id": q.id, "review_status": q.review_status}
+
+
+@router.post("/assistant/query")
+def query_engineering_assistant(
+    payload: AssistantQuery,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """
+    Project-aware RAG Engineering Document Assistant.
+    Explicitly separates:
+    1. Retrieved Document Evidence
+    2. Deterministic Engineering Validation
+    3. AI-Generated Interpretation
+    """
+    q_low = payload.question.lower()
+    params = db.query(ExtractedParameter).filter(ExtractedParameter.project_id == payload.project_id).all()
+    issues = db.query(ValidationIssue).filter(ValidationIssue.project_id == payload.project_id).all()
+    comps = db.query(ComplianceResult).filter(ComplianceResult.project_id == payload.project_id).all()
+
+    evidence = []
+    for p in params[:6]:
+        if any(word in p.parameter_name.lower() for word in q_low.split() if len(word) > 3) or "all" in q_low or "evidence" in q_low:
+            evidence.append(f"{p.parameter_name}: {p.original_value} {p.original_unit or ''} (Confidence {int(p.confidence_score*100)}%)")
+    if not evidence:
+        evidence = [f"{p.parameter_name}: {p.original_value} {p.original_unit or ''}" for p in params[:5]]
+
+    validation_notes = [f"[{i.severity}] {i.parameter_key}: {i.explanation}" for i in issues[:5]]
+    if comps:
+        deviating = [c for c in comps if c.status != "Compliant"]
+        for d in deviating[:5]:
+            validation_notes.append(f"[{d.vendor_name} - {d.status}] {d.parameter_name}: {d.explanation}")
+
+    settings = get_settings()
+    interpretation = (
+        f"Based on {len(params)} extracted parameters, {len(issues)} validation findings, and {len(comps)} vendor compliance checks, "
+        "all missing or deviating items require engineer review before MDS approval or vendor award."
+    )
+
+    api_key = (settings.OPENAI_API_KEY or "").strip()
+    if api_key and not api_key.startswith("sk-your-"):
+        try:
+            from openai import OpenAI
+
+            client = OpenAI(api_key=api_key)
+            resp = client.chat.completions.create(
+                model=settings.OPENAI_MODEL,
+                messages=[
+                    {"role": "system", "content": "You are EngiAI. Answer concisely using ONLY the provided evidence and validation facts. Never invent specifications."},
+                    {"role": "user", "content": f"Question: {payload.question}\nEvidence: {evidence}\nValidation: {validation_notes}"},
+                ],
+                temperature=0.1,
+            )
+            interpretation = resp.choices[0].message.content or interpretation
+        except Exception:
+            pass
+
+    return {
+        "question": payload.question,
+        "retrieved_evidence": evidence,
+        "deterministic_validation": validation_notes or ["No validation issues currently recorded."],
+        "ai_interpretation": interpretation,
+    }
