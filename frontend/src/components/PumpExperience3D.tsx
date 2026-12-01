@@ -131,17 +131,22 @@ function PumpAssembly({
             roughness={0.25}
           />
         </mesh>
-        {showLabels && (
-          <Html position={[0, 1.45, 0]} center>
-            <button
-              type="button"
-              onClick={() => onSelectPart("casing")}
-              className="px-2 py-0.5 rounded bg-white/95 border border-[#DCE4EE] text-[11px] font-semibold text-[#142B49] shadow-sm whitespace-nowrap hover:border-[#2478D4]"
-            >
-              Volute Casing
-            </button>
-          </Html>
-        )}
+        <Html
+          position={[0, 1.45, 0]}
+          center
+          style={{
+            display: showLabels ? "block" : "none",
+            pointerEvents: showLabels ? "auto" : "none",
+          }}
+        >
+          <button
+            type="button"
+            onClick={() => onSelectPart("casing")}
+            className="px-2 py-0.5 rounded bg-white/95 border border-[#DCE4EE] text-[11px] font-semibold text-[#142B49] shadow-sm whitespace-nowrap hover:border-[#2478D4]"
+          >
+            Volute Casing
+          </button>
+        </Html>
       </group>
 
       {/* Impeller */}
@@ -179,17 +184,22 @@ function PumpAssembly({
             </mesh>
           );
         })}
-        {showLabels && (
-          <Html position={[0, -0.78, 0]} center>
-            <button
-              type="button"
-              onClick={() => onSelectPart("impeller")}
-              className="px-2 py-0.5 rounded bg-white/95 border border-[#DCE4EE] text-[11px] font-semibold text-[#142B49] shadow-sm whitespace-nowrap hover:border-[#2478D4]"
-            >
-              Impeller
-            </button>
-          </Html>
-        )}
+        <Html
+          position={[0, -0.78, 0]}
+          center
+          style={{
+            display: showLabels ? "block" : "none",
+            pointerEvents: showLabels ? "auto" : "none",
+          }}
+        >
+          <button
+            type="button"
+            onClick={() => onSelectPart("impeller")}
+            className="px-2 py-0.5 rounded bg-white/95 border border-[#DCE4EE] text-[11px] font-semibold text-[#142B49] shadow-sm whitespace-nowrap hover:border-[#2478D4]"
+          >
+            Impeller
+          </button>
+        </Html>
       </group>
 
       {/* Drive Shaft */}
@@ -209,17 +219,22 @@ function PumpAssembly({
             roughness={0.15}
           />
         </mesh>
-        {showLabels && (
-          <Html position={[0, 0.45, 0]} center>
-            <button
-              type="button"
-              onClick={() => onSelectPart("shaft")}
-              className="px-2 py-0.5 rounded bg-white/95 border border-[#DCE4EE] text-[11px] font-semibold text-[#142B49] shadow-sm whitespace-nowrap hover:border-[#2478D4]"
-            >
-              Shaft &amp; Seal
-            </button>
-          </Html>
-        )}
+        <Html
+          position={[0, 0.45, 0]}
+          center
+          style={{
+            display: showLabels ? "block" : "none",
+            pointerEvents: showLabels ? "auto" : "none",
+          }}
+        >
+          <button
+            type="button"
+            onClick={() => onSelectPart("shaft")}
+            className="px-2 py-0.5 rounded bg-white/95 border border-[#DCE4EE] text-[11px] font-semibold text-[#142B49] shadow-sm whitespace-nowrap hover:border-[#2478D4]"
+          >
+            Shaft &amp; Seal
+          </button>
+        </Html>
       </group>
 
       {/* Electric Motor */}
@@ -239,17 +254,22 @@ function PumpAssembly({
             roughness={0.35}
           />
         </mesh>
-        {showLabels && (
-          <Html position={[0, 0.85, 0]} center>
-            <button
-              type="button"
-              onClick={() => onSelectPart("motor")}
-              className="px-2 py-0.5 rounded bg-white/95 border border-[#DCE4EE] text-[11px] font-semibold text-[#142B49] shadow-sm whitespace-nowrap hover:border-[#2478D4]"
-            >
-              Driver Motor
-            </button>
-          </Html>
-        )}
+        <Html
+          position={[0, 0.85, 0]}
+          center
+          style={{
+            display: showLabels ? "block" : "none",
+            pointerEvents: showLabels ? "auto" : "none",
+          }}
+        >
+          <button
+            type="button"
+            onClick={() => onSelectPart("motor")}
+            className="px-2 py-0.5 rounded bg-white/95 border border-[#DCE4EE] text-[11px] font-semibold text-[#142B49] shadow-sm whitespace-nowrap hover:border-[#2478D4]"
+          >
+            Driver Motor
+          </button>
+        </Html>
       </group>
     </group>
   );
