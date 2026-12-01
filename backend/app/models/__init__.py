@@ -299,6 +299,8 @@ class ScoringProfile(Base):
     desired_weight = Column(Float, default=2.0)
     optional_weight = Column(Float, default=1.0)
     missing_penalty = Column(Float, default=0.5)
+    numeric_tolerance_pct = Column(Float, default=2.0)
+    npsh_margin_min = Column(Float, default=0.5)
     hard_fail_on_mandatory_deviation = Column(Boolean, default=True)
 
 
@@ -325,6 +327,7 @@ class ComplianceResult(Base):
     offered_value = Column(String(255), nullable=True)
     unit = Column(String(60), nullable=True)
     criticality = Column(String(30), nullable=False, default="Mandatory")
+    category = Column(String(40), nullable=False, default="Technical")  # Technical | Document-Control
     status = Column(String(30), nullable=False)  # Compliant, Deviating, Unclear, Missing
     deviation_type = Column(String(30), nullable=True)  # Minor, Major, Critical
     undeclared_deviation = Column(Boolean, default=False)
@@ -356,8 +359,9 @@ class ClarificationQuestion(Base):
     submitted_value = Column(String(255), nullable=True)
     issue_description = Column(Text, nullable=False)
     evidence_reference = Column(String(255), nullable=True)
+    clarification_type = Column(String(40), nullable=False, default="Technical")  # Technical | Document-Control
     suggested_question = Column(Text, nullable=False)
-    review_status = Column(String(40), nullable=False, default="Pending")  # Pending, Approved, Rejected
+    review_status = Column(String(40), nullable=False, default="Draft")  # Draft, Reviewed, Sent, Responded, Resolved
     created_at = Column(DateTime, default=utc_now)
 
 

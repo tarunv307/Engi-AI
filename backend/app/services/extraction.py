@@ -171,14 +171,21 @@ def classify_document(filename: str, pages: List[Dict[str, Any]]) -> Tuple[str, 
     Never silently classifies a Vendor Technical Offer as an MDS Template.
     """
     fn = filename.lower()
+    head = " ".join((p.get("raw_text") or "")[:450] for p in pages[:1]).lower()
     sample = " ".join((p.get("raw_text") or "")[:1800] for p in pages[:2]).lower()
     combined = f"{fn} {sample}"
 
+    # 1. Explicit title / filename checks so a Project Spec mentioning "Required Vendor Documentation" isn't misclassified as a Vendor Offer
+    if "process data sheet" in head or "pds" in fn or "process / operating data" in sample:
+        return "Process Data Sheet", None
+
+    if "project technical specification" in head or "project specification" in head or "spec" in fn:
+        return "Project Specification", None
+
     vendor_signals = (
-        "vendor",
-        "offer",
+        "technical offer",
+        "vendor offer",
         "quotation",
-        "bid",
         "proposal",
         "quote",
         "supplier",
@@ -187,16 +194,34 @@ def classify_document(filename: str, pages: List[Dict[str, Any]]) -> Tuple[str, 
         "flowserve",
         "ebara",
     )
-    if any(sig in combined for sig in vendor_signals):
+    if (
+        "vendor" in fn
+        or "offer" in fn
+        or "bid" in fn
+        or any(sig in head or sig in fn for sig in vendor_signals)
+        or re.search(r"vendor\s+[a-z0-9]\b", head)
+    ):
         vendor_name = None
-        m = re.search(r"vendor\s+([a-z0-9]+)", combined, re.IGNORECASE)
-        if m:
-            vendor_name = f"Vendor {m.group(1).upper()}"
-        else:
+        # 1. Explicit "Vendor\nVendor A" or "Vendor: KSB" line in document text
+        explicit_m = re.search(r"vendor\s*[:\n]+\s*(vendor\s+[a-z0-9]+|[a-z0-9][a-z0-9\s\-]{1,30})", sample, re.IGNORECASE)
+        if explicit_m:
+            cand = explicit_m.group(1).strip()
+            if cand.lower() not in ("offer", "technical", "technical offer", "notes", "details"):
+                vendor_name = cand.title() if not cand.lower().startswith("vendor ") else f"Vendor {cand.split()[-1].upper()}"
+
+        # 2. Match "Vendor A" / "Vendor B" / "Vendor C" (single letter or number)
+        if not vendor_name:
+            ab_m = re.search(r"vendor[\s_\-]+([a-z0-9])\b", combined, re.IGNORECASE)
+            if ab_m:
+                vendor_name = f"Vendor {ab_m.group(1).upper()}"
+
+        # 3. Known manufacturer brands
+        if not vendor_name:
             for brand in ("KSB", "Sulzer", "Flowserve", "Ebara"):
                 if brand.lower() in combined:
                     vendor_name = brand
                     break
+
         if not vendor_name:
             base = os.path.splitext(os.path.basename(filename))[0]
             vendor_name = base.replace("_", " ").replace("-", " ").title()[:40]

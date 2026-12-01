@@ -386,19 +386,24 @@ def generate_engineering_pdf(db: Session, project_id: int, report_type: str) -> 
                 _p("Compliant", st["cell_hdr"]),
                 _p("Deviating", st["cell_hdr"]),
                 _p("Missing", st["cell_hdr"]),
+                _p("Doc Warnings", st["cell_hdr"]),
             ]]
             for idx, rk in enumerate(ranking, start=1):
                 cnts = rk.get("counts", {})
                 r_rows.append([
                     _p(f"#{idx}", st["cell_bold"]),
                     _p(rk.get("vendor_name"), st["cell_bold"]),
-                    _p(f"{rk.get('score_pct')}%", st["cell"]),
+                    _p(f"{rk.get('score_pct')}% ({rk.get('awarded')}/{rk.get('max_score')})", st["cell"]),
                     _p("Yes" if rk.get("hard_failed") else "No", st["cell"]),
                     _p(cnts.get("Compliant", 0), st["cell"]),
                     _p(cnts.get("Deviating", 0), st["cell"]),
                     _p(cnts.get("Missing", 0), st["cell"]),
+                    _p(rk.get("doc_control_warnings", 0), st["cell"]),
                 ])
-            story.append(_styled_table(r_rows, [usable_w * w for w in (0.08, 0.24, 0.14, 0.18, 0.12, 0.12, 0.12)]))
+            story.append(_styled_table(r_rows, [usable_w * w for w in (0.07, 0.20, 0.17, 0.14, 0.10, 0.10, 0.10, 0.12)]))
+            if ranking[0].get("scoring_formula"):
+                story.append(Spacer(1, 2 * mm))
+                story.append(Paragraph(f"Scoring Methodology: {ranking[0]['scoring_formula']}", st["cell"]))
             story.append(Spacer(1, 6 * mm))
 
         c_rows = [[
@@ -477,6 +482,10 @@ def generate_engineering_pdf(db: Session, project_id: int, report_type: str) -> 
         add_validation_section()
     elif report_type in ("tbe", "vendor_comparison"):
         add_tbe_section()
+        story.append(Spacer(1, 6 * mm))
+        add_deviations_section()
+        story.append(Spacer(1, 6 * mm))
+        add_clarifications_section()
     elif report_type == "deviations":
         add_deviations_section()
     elif report_type == "clarifications":

@@ -1,4 +1,4 @@
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 from sqlalchemy.orm import Session
 
@@ -22,47 +22,163 @@ EQUIVALENT_SETS = [
     {"api 682 plan 11/52", "plan 11/52", "api 682 dual seal plan 11/52"},
 ]
 
+DOCUMENT_CONTROL_KEYS: Set[str] = {
+    "project",
+    "equipment_tag",
+    "document_no",
+    "revision",
+    "offer_reference",
+    "vendor",
+    "design_reference",
+    "quantity",
+    "technical_datasheet",
+    "performance_curve",
+    "general_arrangement_drawing",
+    "material_details",
+    "npsh_data",
+}
+
+PLACEHOLDER_VENDOR_NAMES = {"vendor offer", "vendor technical", "vendor", "unknown"}
+
+
+def _pressure_basis(unit: Optional[str]) -> Optional[str]:
+    if not unit:
+        return None
+    u = unit.strip().lower().replace(" ", "")
+    if "(g)" in u or u.endswith("g"):
+        return "gauge"
+    if "(a)" in u or u.endswith("a"):
+        return "absolute"
+    return "unspecified"
+
 
 def evaluate_vendor_parameter(
-    mds: MDSItem, vp: Optional[VendorParameter]
+    mds: MDSItem,
+    vp: Optional[VendorParameter],
+    tolerance_pct: float = 2.0,
+    npsh_margin_min: float = 0.5,
 ) -> Tuple[str, Optional[str], bool, str]:
     """
-    Compare single vendor parameter against approved MDS requirement.
+    Parameter-aware comparison against approved MDS requirement.
     Returns (status, deviation_type, undeclared_deviation, explanation).
     Statuses: Compliant | Deviating | Unclear | Missing.
     """
-    if vp is None or not vp.offered_value or vp.offered_value.strip() == "":
+    if (
+        vp is None
+        or not vp.offered_value
+        or vp.offered_value.strip().lower() in ("", "not stated", "not provided", "missing", "—", "-")
+    ):
         dev = "Critical" if mds.criticality == "Mandatory" else "Major" if mds.criticality == "Desired" else "Minor"
-        return "Missing", dev, False, f"Vendor omitted '{mds.parameter_name}' from technical offer."
+        return "Missing", dev, False, f"Vendor did not state '{mds.parameter_name}' in technical offer."
 
     if vp.confidence_score < 0.70 or "unclear" in vp.offered_value.lower() or "tbd" in vp.offered_value.lower():
-        return "Unclear", "Minor", False, f"Submitted value '{vp.offered_value}' is ambiguous or low confidence ({int(vp.confidence_score * 100)}%)."
+        return (
+            "Unclear",
+            "Minor",
+            False,
+            f"Submitted value '{vp.offered_value}' is ambiguous or low confidence ({int(vp.confidence_score * 100)}%).",
+        )
 
-    # Numeric + unit-aware comparison
+    # Special Rule 1: NPSHa (MDS) vs NPSHr (Vendor Offer)
+    if mds.parameter_key == "npsh_available":
+        if mds.normalized_value is not None and vp.normalized_value is not None:
+            margin = round(mds.normalized_value - vp.normalized_value, 2)
+            if margin >= npsh_margin_min:
+                return (
+                    "Compliant",
+                    None,
+                    False,
+                    f"NPSHr ({vp.offered_value} {vp.unit or 'm'}) satisfies NPSHa ({mds.required_value} {mds.unit or 'm'}) with +{margin} m margin (>= {npsh_margin_min} m).",
+                )
+            dev = "Critical" if mds.criticality == "Mandatory" else "Major"
+            return (
+                "Deviating",
+                dev,
+                mds.criticality == "Mandatory",
+                f"Insufficient NPSH margin: NPSHa {mds.normalized_value} m - NPSHr {vp.normalized_value} m = {margin} m (min {npsh_margin_min} m).",
+            )
+
+    # Special Rule 2: Minimum Efficiency (lower-bound: offered >= required)
+    if mds.parameter_key == "minimum_efficiency":
+        if mds.normalized_value is not None and vp.normalized_value is not None:
+            if vp.normalized_value >= mds.normalized_value:
+                return (
+                    "Compliant",
+                    None,
+                    False,
+                    f"Offered efficiency {vp.normalized_value}% meets or exceeds minimum {mds.normalized_value}% (subject to rated operating conditions).",
+                )
+            dev = "Critical" if mds.criticality == "Mandatory" else "Major"
+            return (
+                "Deviating",
+                dev,
+                mds.criticality == "Mandatory",
+                f"Offered efficiency {vp.normalized_value}% is below required minimum {mds.normalized_value}%.",
+            )
+
+    # Special Rule 3: Pressure basis check (gauge vs absolute)
+    if mds.parameter_key in ("discharge_pressure", "suction_pressure"):
+        req_basis = _pressure_basis(mds.normalized_unit or mds.unit)
+        off_basis = _pressure_basis(vp.normalized_unit or vp.unit)
+        if req_basis in ("gauge", "absolute") and off_basis in ("gauge", "absolute") and req_basis != off_basis:
+            dev = "Critical" if mds.criticality == "Mandatory" else "Major"
+            return (
+                "Deviating",
+                dev,
+                True,
+                f"Pressure basis mismatch: MDS specifies {req_basis} ({mds.unit}) whereas offer specifies {off_basis} ({vp.unit}).",
+            )
+
+    # General numeric + unit-aware comparison
     if mds.normalized_value is not None and vp.normalized_value is not None:
         if mds.normalized_unit != vp.normalized_unit and mds.normalized_unit and vp.normalized_unit:
             dev = "Critical" if mds.criticality == "Mandatory" else "Major"
-            return "Deviating", dev, True, f"Incompatible units: required {mds.normalized_unit}, offered {vp.normalized_unit}."
+            return (
+                "Deviating",
+                dev,
+                True,
+                f"Incompatible units: required {mds.normalized_unit}, offered {vp.normalized_unit}.",
+            )
 
         denom = abs(mds.normalized_value) if mds.normalized_value != 0 else 1.0
         diff_pct = abs(vp.normalized_value - mds.normalized_value) / denom * 100.0
-        if diff_pct <= 2.0:
-            return "Compliant", None, False, f"Matches MDS within 2% tolerance ({vp.normalized_value} {vp.normalized_unit or ''} vs {mds.normalized_value} {mds.normalized_unit or ''})."
+        if diff_pct <= tolerance_pct:
+            return (
+                "Compliant",
+                None,
+                False,
+                f"Matches MDS within ±{tolerance_pct}% tolerance ({vp.offered_value} {vp.unit or ''} -> {vp.normalized_value} {vp.normalized_unit or ''}).",
+            )
         dev = "Critical" if mds.criticality == "Mandatory" else "Major" if mds.criticality == "Desired" else "Minor"
-        return "Deviating", dev, mds.criticality == "Mandatory", f"Numeric variance of {diff_pct:.1f}%: offered {vp.normalized_value} {vp.normalized_unit or ''} vs required {mds.normalized_value} {mds.normalized_unit or ''}."
+        return (
+            "Deviating",
+            dev,
+            mds.criticality == "Mandatory",
+            f"Variance of {diff_pct:.1f}% exceeds ±{tolerance_pct}% tolerance: offered {vp.offered_value} {vp.unit or ''} vs required {mds.required_value} {mds.unit or ''}.",
+        )
 
-    # Qualitative / semantic comparison
+    # Material & qualitative text comparison (never numeric)
     m_low = mds.required_value.strip().lower()
     v_low = vp.offered_value.strip().lower()
     if m_low == v_low or m_low in v_low or v_low in m_low:
-        return "Compliant", None, False, "Matches MDS qualitative specification."
+        return "Compliant", None, False, f"Matches MDS specification ('{vp.offered_value}')."
 
     for eq in EQUIVALENT_SETS:
         if any(t in m_low for t in eq) and any(t in v_low for t in eq):
-            return "Compliant", None, False, f"Equivalent material/standard: '{vp.offered_value}' satisfies '{mds.required_value}'."
+            return (
+                "Compliant",
+                None,
+                False,
+                f"Engineer-approved equivalent material/standard: '{vp.offered_value}' satisfies '{mds.required_value}'.",
+            )
 
     dev = "Critical" if mds.criticality == "Mandatory" else "Major" if mds.criticality == "Desired" else "Minor"
-    return "Deviating", dev, mds.criticality == "Mandatory", f"Specification mismatch: offered '{vp.offered_value}' vs required '{mds.required_value}'."
+    return (
+        "Deviating",
+        dev,
+        mds.criticality == "Mandatory",
+        f"Specification mismatch: offered '{vp.offered_value}' vs required '{mds.required_value}'.",
+    )
 
 
 def run_tbe_comparison(db: Session, project_id: int) -> ComparisonRun:
@@ -93,9 +209,31 @@ def run_tbe_comparison(db: Session, project_id: int) -> ComparisonRun:
         db.add(profile)
         db.flush()
 
-    vendors = db.query(Vendor).filter(Vendor.project_id == project_id).all()
-    if not vendors:
-        raise ValueError("No vendors registered for this project.")
+    all_vendors = db.query(Vendor).filter(Vendor.project_id == project_id).all()
+    # Filter to real vendors with an actual uploaded offer containing parameters
+    valid_vendors: List[Tuple[Vendor, VendorOffer, List[VendorParameter]]] = []
+    for v in all_vendors:
+        if v.name.strip().lower() in PLACEHOLDER_VENDOR_NAMES:
+            continue
+        offer = (
+            db.query(VendorOffer)
+            .filter(VendorOffer.project_id == project_id, VendorOffer.vendor_id == v.id)
+            .order_by(VendorOffer.version_number.desc())
+            .first()
+        )
+        if not offer:
+            continue
+        vparams = (
+            db.query(VendorParameter)
+            .filter(VendorParameter.vendor_offer_id == offer.id)
+            .all()
+        )
+        if not vparams:
+            continue
+        valid_vendors.append((v, offer, vparams))
+
+    if not valid_vendors:
+        raise ValueError("No valid vendors with processed technical offers found for this project.")
 
     run = ComparisonRun(
         project_id=project_id,
@@ -105,6 +243,12 @@ def run_tbe_comparison(db: Session, project_id: int) -> ComparisonRun:
     db.add(run)
     db.flush()
 
+    # Clear previous Draft clarifications for this project so re-runs don't duplicate
+    db.query(ClarificationQuestion).filter(
+        ClarificationQuestion.project_id == project_id,
+        ClarificationQuestion.review_status == "Draft",
+    ).delete()
+
     weight_map = {
         "Mandatory": profile.mandatory_weight,
         "Desired": profile.desired_weight,
@@ -112,48 +256,59 @@ def run_tbe_comparison(db: Session, project_id: int) -> ComparisonRun:
     }
 
     vendor_scores: Dict[str, Dict] = {}
+    seen_clarifications: Set[Tuple[str, str]] = set()
 
-    for vendor in vendors:
-        offer = (
-            db.query(VendorOffer)
-            .filter(VendorOffer.project_id == project_id, VendorOffer.vendor_id == vendor.id)
-            .order_by(VendorOffer.version_number.desc())
-            .first()
-        )
-        vparams = (
-            db.query(VendorParameter)
-            .filter(VendorParameter.vendor_offer_id == offer.id)
-            .all()
-            if offer
-            else []
-        )
+    for vendor, offer, vparams in valid_vendors:
         vp_map = {vp.parameter_key: vp for vp in vparams}
 
         total_awarded = 0.0
         total_max = 0.0
         hard_failed = False
         counts = {"Compliant": 0, "Deviating": 0, "Unclear": 0, "Missing": 0}
+        doc_warnings = 0
 
         for mds in mds_items:
-            vp = vp_map.get(mds.parameter_key)
-            status, dev_type, undeclared, explanation = evaluate_vendor_parameter(mds, vp)
-            counts[status] += 1
+            is_doc_ctrl = mds.parameter_key in DOCUMENT_CONTROL_KEYS
+            param_category = "Document-Control" if is_doc_ctrl else "Technical"
 
-            max_pts = weight_map.get(mds.criticality, 1.0)
-            total_max += max_pts
-
-            if status == "Compliant":
-                awarded = max_pts
-            elif status == "Missing":
-                awarded = max(0.0, -profile.missing_penalty)
-            elif status == "Unclear":
-                awarded = max_pts * 0.25
+            # Match NPSHa in MDS against NPSHr in Vendor Offer
+            if mds.parameter_key == "npsh_available":
+                vp = vp_map.get("npsh_required") or vp_map.get("npsh_available")
             else:
-                awarded = 0.0
-                if mds.criticality == "Mandatory" and profile.hard_fail_on_mandatory_deviation:
-                    hard_failed = True
+                vp = vp_map.get(mds.parameter_key)
 
-            total_awarded += awarded
+            status, dev_type, undeclared, explanation = evaluate_vendor_parameter(
+                mds,
+                vp,
+                tolerance_pct=profile.numeric_tolerance_pct,
+                npsh_margin_min=profile.npsh_margin_min,
+            )
+
+            if is_doc_ctrl:
+                # Document-control items never count toward technical score or mandatory hard-fail
+                awarded = 0.0
+                max_pts = 0.0
+                if status != "Compliant":
+                    doc_warnings += 1
+                    dev_type = "Minor"
+                    undeclared = False
+            else:
+                counts[status] += 1
+                max_pts = weight_map.get(mds.criticality, 1.0)
+                total_max += max_pts
+
+                if status == "Compliant":
+                    awarded = max_pts
+                elif status == "Missing":
+                    awarded = 0.0
+                elif status == "Unclear":
+                    awarded = round(max_pts * 0.25, 2)
+                else:
+                    awarded = 0.0
+                    if mds.criticality == "Mandatory" and profile.hard_fail_on_mandatory_deviation:
+                        hard_failed = True
+
+                total_awarded += awarded
 
             res = ComplianceResult(
                 comparison_run_id=run.id,
@@ -166,6 +321,7 @@ def run_tbe_comparison(db: Session, project_id: int) -> ComparisonRun:
                 offered_value=f"{vp.offered_value} {vp.unit or ''}".strip() if vp else None,
                 unit=vp.unit if vp else None,
                 criticality=mds.criticality,
+                category=param_category,
                 status=status,
                 deviation_type=dev_type,
                 undeclared_deviation=undeclared,
@@ -176,29 +332,39 @@ def run_tbe_comparison(db: Session, project_id: int) -> ComparisonRun:
             db.add(res)
 
             if status != "Compliant":
-                db.add(
-                    DeviationRegister(
-                        comparison_run_id=run.id,
-                        project_id=project_id,
-                        vendor_name=vendor.name,
-                        parameter_name=mds.parameter_name,
-                        severity=dev_type or "Minor",
-                        description=explanation,
+                if not is_doc_ctrl:
+                    db.add(
+                        DeviationRegister(
+                            comparison_run_id=run.id,
+                            project_id=project_id,
+                            vendor_name=vendor.name,
+                            parameter_name=mds.parameter_name,
+                            severity=dev_type or "Minor",
+                            description=explanation,
+                        )
                     )
-                )
-                db.add(
-                    ClarificationQuestion(
-                        project_id=project_id,
-                        vendor_name=vendor.name,
-                        parameter_name=mds.parameter_name,
-                        original_requirement=f"{mds.required_value} {mds.unit or ''}".strip(),
-                        submitted_value=f"{vp.offered_value} {vp.unit or ''}".strip() if vp else "Not Submitted",
-                        issue_description=explanation,
-                        evidence_reference=f"Vendor Offer p.{vp.source_page}" if vp else "Omitted",
-                        suggested_question=f"Please clarify or confirm compliance for '{mds.parameter_name}' (MDS requires {mds.required_value} {mds.unit or ''}; offer states {vp.offered_value if vp else 'none'}).",
-                        review_status="Pending",
+
+                c_key = (vendor.name, mds.parameter_name)
+                if c_key not in seen_clarifications:
+                    seen_clarifications.add(c_key)
+                    db.add(
+                        ClarificationQuestion(
+                            project_id=project_id,
+                            vendor_name=vendor.name,
+                            parameter_name=mds.parameter_name,
+                            original_requirement=f"{mds.required_value} {mds.unit or ''}".strip(),
+                            submitted_value=f"{vp.offered_value} {vp.unit or ''}".strip() if vp else "Not Submitted",
+                            issue_description=explanation,
+                            evidence_reference=f"Vendor Offer p.{vp.source_page}" if vp else "Omitted",
+                            clarification_type=param_category,
+                            suggested_question=(
+                                f"For '{mds.parameter_name}', MDS requires {mds.required_value} {mds.unit or ''}, "
+                                f"whereas {vendor.name}'s offer states '{vp.offered_value if vp else 'Not Submitted'}'. "
+                                "Please clarify or confirm technical compliance."
+                            ),
+                            review_status="Draft",
+                        )
                     )
-                )
 
         pct = round((total_awarded / total_max) * 100.0, 1) if total_max > 0 else 0.0
         vendor_scores[vendor.name] = {
@@ -209,6 +375,12 @@ def run_tbe_comparison(db: Session, project_id: int) -> ComparisonRun:
             "max_score": round(total_max, 2),
             "hard_failed": hard_failed,
             "counts": counts,
+            "doc_control_warnings": doc_warnings,
+            "scoring_formula": (
+                f"Score = (Earned {round(total_awarded, 2)} / Max Technical {round(total_max, 2)}) × 100 "
+                f"[Weights: Mandatory={profile.mandatory_weight}, Desired={profile.desired_weight}, Optional={profile.optional_weight}; "
+                f"Tolerance=±{profile.numeric_tolerance_pct}%; Min NPSH Margin={profile.npsh_margin_min} m]"
+            ),
         }
 
     ranked = sorted(

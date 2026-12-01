@@ -8,10 +8,10 @@ import {
   Printer,
   Download,
   Plus,
-  Check,
-  X,
   AlertCircle,
   ArrowRight,
+  Trash2,
+  Pencil,
 } from "lucide-react";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -31,6 +31,10 @@ import { useProjectId } from "@/lib/useProjectId";
 interface VendorItem {
   id: number;
   name: string;
+  has_offer: boolean;
+  upload_status: string;
+  processing_status: string;
+  parameter_count: number;
 }
 
 interface RankingItem {
@@ -41,6 +45,8 @@ interface RankingItem {
   max_score: number;
   hard_failed: boolean;
   counts: Record<string, number>;
+  doc_control_warnings?: number;
+  scoring_formula?: string;
 }
 
 interface ComplianceItem {
@@ -51,6 +57,7 @@ interface ComplianceItem {
   required_value: string;
   offered_value?: string | null;
   criticality: string;
+  category?: string;
   status: string;
   deviation_type?: string | null;
   explanation?: string | null;
@@ -62,9 +69,12 @@ interface ClarificationItem {
   parameter_name: string;
   original_requirement: string;
   submitted_value?: string | null;
+  clarification_type?: string;
   suggested_question: string;
   review_status: string;
 }
+
+const CLARIFICATION_STATUSES = ["Draft", "Reviewed", "Sent", "Responded", "Resolved"];
 
 function StatusPill({ status, devType }: { status: string; devType?: string | null }) {
   if (status === "Compliant") {
@@ -90,6 +100,7 @@ export default function VendorTBEPage() {
   const [ranking, setRanking] = useState<RankingItem[]>([]);
   const [results, setResults] = useState<ComplianceItem[]>([]);
   const [clarifications, setClarifications] = useState<ClarificationItem[]>([]);
+  const [filterStatus, setFilterStatus] = useState<string>("All");
   const [error, setError] = useState<string | null>(null);
   const [running, setRunning] = useState(false);
 
@@ -136,12 +147,37 @@ export default function VendorTBEPage() {
   const handleAddVendor = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newVendor.trim()) return;
-    await apiFetch("/vendors", {
-      method: "POST",
-      body: JSON.stringify({ project_id: projectId, name: newVendor.trim() }),
+    setError(null);
+    try {
+      await apiFetch("/vendors", {
+        method: "POST",
+        body: JSON.stringify({ project_id: projectId, name: newVendor.trim() }),
+      });
+      setNewVendor("");
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to add vendor");
+    }
+  };
+
+  const handleRenameVendor = async (v: VendorItem) => {
+    const nextName = window.prompt("Rename vendor:", v.name);
+    if (!nextName || !nextName.trim()) return;
+    await apiFetch(`/vendors/${v.id}`, {
+      method: "PATCH",
+      body: JSON.stringify({ name: nextName.trim() }),
     });
-    setNewVendor("");
     await loadAll();
+  };
+
+  const handleDeleteVendor = async (v: VendorItem) => {
+    setError(null);
+    try {
+      await apiFetch(`/vendors/${v.id}`, { method: "DELETE" });
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Cannot remove vendor");
+    }
   };
 
   const handleUploadOffer = async (vendorId: number, e: React.ChangeEvent<HTMLInputElement>) => {
@@ -179,31 +215,62 @@ export default function VendorTBEPage() {
     }
   };
 
-  const handleClarificationDecision = async (id: number, status: "Approved" | "Rejected") => {
+  const handleClarificationChange = async (
+    id: number,
+    review_status?: string,
+    suggested_question?: string
+  ) => {
     await apiFetch(`/clarifications/${id}`, {
       method: "PATCH",
-      body: JSON.stringify({ review_status: status }),
+      body: JSON.stringify({ review_status, suggested_question }),
     });
     await loadAll();
   };
 
   const paramRows = useMemo(() => {
-    const map: Record<string, { name: string; req: string; crit: string; byVendor: Record<string, ComplianceItem> }> = {};
+    const map: Record<
+      string,
+      {
+        name: string;
+        req: string;
+        crit: string;
+        category: string;
+        byVendor: Record<string, ComplianceItem>;
+      }
+    > = {};
     for (const r of results) {
       if (!map[r.parameter_key]) {
-        map[r.parameter_key] = { name: r.parameter_name, req: r.required_value, crit: r.criticality, byVendor: {} };
+        map[r.parameter_key] = {
+          name: r.parameter_name,
+          req: r.required_value,
+          crit: r.criticality,
+          category: r.category || "Technical",
+          byVendor: {},
+        };
       }
       map[r.parameter_key].byVendor[r.vendor_name] = r;
     }
-    return Object.entries(map);
-  }, [results]);
+    return Object.entries(map).filter(([, row]) => {
+      if (filterStatus === "All") return true;
+      if (filterStatus === "Document-Control") return row.category === "Document-Control";
+      if (filterStatus === "Mandatory Hard-Fail") {
+        return (
+          row.category === "Technical" &&
+          row.crit === "Mandatory" &&
+          Object.values(row.byVendor).some((v) => v.status === "Deviating")
+        );
+      }
+      return Object.values(row.byVendor).some((v) => v.status === filterStatus);
+    });
+  }, [results, filterStatus]);
 
   const exportCSV = () => {
-    const header = "Vendor,Parameter,Criticality,Required,Offered,Status,DeviationType,Explanation\n";
+    const header =
+      "Vendor,Category,Parameter,Criticality,Required,Offered,Classification,DeviationType,Explanation\n";
     const rows = results
       .map(
         (r) =>
-          `"${r.vendor_name}","${r.parameter_name}","${r.criticality}","${r.required_value}","${r.offered_value ?? ""}","${r.status}","${r.deviation_type ?? ""}","${(r.explanation ?? "").replace(/"/g, '""')}"`
+          `"${r.vendor_name}","${r.category || "Technical"}","${r.parameter_name}","${r.criticality}","${r.required_value}","${r.offered_value ?? ""}","${r.status}","${r.deviation_type ?? ""}","${(r.explanation ?? "").replace(/"/g, '""')}"`
       )
       .join("\n");
     const blob = new Blob([header + rows], { type: "text/csv" });
@@ -217,17 +284,17 @@ export default function VendorTBEPage() {
 
   return (
     <div className="space-y-6">
-      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 print:hidden">
+      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
         <div>
           <h1 className="text-2xl font-bold text-[#142B49]">
             Vendor Intelligence &amp; Technical Bid Evaluation
           </h1>
           <p className="text-sm text-[#4B607F]">
-            Weighted technical scoring, 4-status compliance matrix, and clarification generator.
+            Parameter-aware TBE with NPSH margin, pressure-basis checks, weighted scoring, and deduplicated clarifications.
           </p>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <Button
             onClick={handleRunTBE}
             disabled={running}
@@ -239,9 +306,7 @@ export default function VendorTBEPage() {
           <Button variant="outline" onClick={exportCSV} disabled={results.length === 0}>
             <Download className="w-4 h-4 mr-1.5" /> CSV
           </Button>
-          <a
-            href={`${API_V1_URL}/projects/${projectId}/reports/tbe/pdf?download=true`}
-          >
+          <a href={`${API_V1_URL}/projects/${projectId}/reports/tbe/pdf?download=true`}>
             <Button variant="outline" disabled={results.length === 0}>
               <Printer className="w-4 h-4 mr-1.5" /> PDF Report
             </Button>
@@ -263,15 +328,17 @@ export default function VendorTBEPage() {
         </div>
       )}
 
-      {/* Vendor Registration & Offer Upload */}
-      <Card className="bg-white border-[#DCE4EE] print:hidden">
+      {/* Registered Vendors */}
+      <Card className="bg-white border-[#DCE4EE]">
         <CardHeader className="flex flex-row items-center justify-between">
-          <CardTitle className="text-base font-semibold">Registered Vendors &amp; Offers</CardTitle>
+          <CardTitle className="text-base font-semibold">
+            Registered Vendors ({vendors.length})
+          </CardTitle>
           <form onSubmit={handleAddVendor} className="flex items-center gap-2">
             <Input
               value={newVendor}
               onChange={(e) => setNewVendor(e.target.value)}
-              placeholder="Add vendor (e.g. Sulzer / KSB)"
+              placeholder="Add vendor (e.g. KSB / Sulzer)"
               className="h-8 text-xs w-52"
             />
             <Button type="submit" size="sm" variant="outline" className="h-8 text-xs">
@@ -281,9 +348,38 @@ export default function VendorTBEPage() {
         </CardHeader>
         <CardContent className="grid grid-cols-1 md:grid-cols-3 gap-3">
           {vendors.map((v) => (
-            <div key={v.id} className="p-3 rounded-lg border border-[#DCE4EE] flex items-center justify-between">
-              <span className="text-sm font-semibold text-[#142B49]">{v.name}</span>
-              <label className="cursor-pointer inline-flex items-center gap-1 px-2.5 py-1 rounded bg-[#E9F3FF] text-[#2478D4] text-xs font-semibold hover:bg-[#D4E7FF]">
+            <div
+              key={v.id}
+              className="p-3 rounded-lg border border-[#DCE4EE] space-y-2"
+            >
+              <div className="flex items-center justify-between">
+                <span className="text-sm font-semibold text-[#142B49]">{v.name}</span>
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() => handleRenameVendor(v)}
+                    title="Rename Vendor"
+                    className="p-1 text-[#4B607F] hover:text-[#2478D4]"
+                  >
+                    <Pencil className="w-3.5 h-3.5" />
+                  </button>
+                  {!v.has_offer && (
+                    <button
+                      type="button"
+                      onClick={() => handleDeleteVendor(v)}
+                      title="Remove Unused Vendor"
+                      className="p-1 text-[#4B607F] hover:text-[#D64545]"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
+              </div>
+              <div className="flex items-center justify-between text-[11px] text-[#4B607F]">
+                <span>Upload: {v.upload_status}</span>
+                <span>Processing: {v.processing_status}</span>
+              </div>
+              <label className="cursor-pointer w-full flex items-center justify-center gap-1 px-2.5 py-1.5 rounded bg-[#E9F3FF] text-[#2478D4] text-xs font-semibold hover:bg-[#D4E7FF]">
                 <input
                   type="file"
                   accept=".pdf,.xlsx,.xls,.docx,.txt"
@@ -297,41 +393,75 @@ export default function VendorTBEPage() {
         </CardContent>
       </Card>
 
-      {/* Weighted Scoring Ranking */}
+      {/* Weighted Scoring Breakdown */}
       {ranking.length > 0 && (
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-          {ranking.map((r, idx) => (
-            <Card key={r.vendor_id} className="bg-white border-[#DCE4EE]">
-              <CardContent className="p-4 space-y-2">
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-bold text-[#2478D4]">Rank #{idx + 1}</span>
-                  {r.hard_failed && (
-                    <Badge className="bg-[#D64545]/15 text-[#D64545]">Mandatory Hard-Fail</Badge>
-                  )}
-                </div>
-                <p className="text-lg font-bold text-[#142B49]">{r.vendor_name}</p>
-                <p className="text-2xl font-bold text-[#21865B]">{r.score_pct}%</p>
-                <p className="text-xs text-[#4B607F]">
-                  Score: {r.awarded}/{r.max_score} pts • Compliant: {r.counts.Compliant ?? 0} • Deviating: {r.counts.Deviating ?? 0} • Missing: {r.counts.Missing ?? 0}
-                </p>
-              </CardContent>
-            </Card>
-          ))}
+        <div className="space-y-3">
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+            {ranking.map((r, idx) => (
+              <Card key={r.vendor_id} className="bg-white border-[#DCE4EE]">
+                <CardContent className="p-4 space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-bold text-[#2478D4]">
+                      Technical Rank #{idx + 1}
+                    </span>
+                    {r.hard_failed && (
+                      <Badge className="bg-[#D64545]/15 text-[#D64545]">
+                        Mandatory Hard-Fail
+                      </Badge>
+                    )}
+                  </div>
+                  <p className="text-lg font-bold text-[#142B49]">{r.vendor_name}</p>
+                  <p className="text-2xl font-bold text-[#21865B]">{r.score_pct}%</p>
+                  <p className="text-xs text-[#4B607F]">
+                    Earned: {r.awarded}/{r.max_score} pts • Compliant: {r.counts.Compliant ?? 0} • Deviating: {r.counts.Deviating ?? 0} • Missing: {r.counts.Missing ?? 0} • Unclear: {r.counts.Unclear ?? 0}
+                  </p>
+                  <p className="text-[11px] text-[#C47B20]">
+                    Document-Control Warnings: {r.doc_control_warnings ?? 0}
+                  </p>
+                </CardContent>
+              </Card>
+            ))}
+          </div>
+          {ranking[0]?.scoring_formula && (
+            <p className="text-xs text-[#4B607F] bg-white border border-[#DCE4EE] rounded-md px-3 py-2">
+              <strong>Formula:</strong> {ranking[0].scoring_formula} — <em>Final vendor selection always requires engineer approval.</em>
+            </p>
+          )}
         </div>
       )}
 
-      {/* Compliance Matrix */}
-      {paramRows.length > 0 && (
+      {/* Compliance Matrix with Filters */}
+      {results.length > 0 && (
         <Card className="bg-white border-[#DCE4EE]">
-          <CardHeader>
-            <CardTitle className="text-base font-semibold">Side-by-Side Compliance Matrix</CardTitle>
+          <CardHeader className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+            <CardTitle className="text-base font-semibold">
+              Side-by-Side Compliance Matrix ({paramRows.length})
+            </CardTitle>
+            <div className="flex flex-wrap gap-1.5">
+              {["All", "Compliant", "Deviating", "Missing", "Unclear", "Mandatory Hard-Fail", "Document-Control"].map(
+                (f) => (
+                  <button
+                    key={f}
+                    type="button"
+                    onClick={() => setFilterStatus(f)}
+                    className={`px-2.5 py-1 rounded text-xs font-medium border ${
+                      filterStatus === f
+                        ? "bg-[#2478D4] text-white border-[#2478D4]"
+                        : "bg-white text-[#4B607F] border-[#DCE4EE]"
+                    }`}
+                  >
+                    {f}
+                  </button>
+                )
+              )}
+            </div>
           </CardHeader>
           <CardContent>
             <Table>
               <TableHeader>
                 <TableRow>
                   <TableHead>Parameter</TableHead>
-                  <TableHead>Criticality</TableHead>
+                  <TableHead>Category / Crit.</TableHead>
                   <TableHead>MDS Requirement</TableHead>
                   {ranking.map((r) => (
                     <TableHead key={r.vendor_name}>{r.vendor_name}</TableHead>
@@ -341,8 +471,13 @@ export default function VendorTBEPage() {
               <TableBody>
                 {paramRows.map(([key, row]) => (
                   <TableRow key={key}>
-                    <TableCell className="font-medium text-[#142B49]">{row.name}</TableCell>
-                    <TableCell className="text-xs text-[#4B607F]">{row.crit}</TableCell>
+                    <TableCell className="font-medium text-[#142B49] text-xs">
+                      {row.name}
+                    </TableCell>
+                    <TableCell className="text-[11px] text-[#4B607F]">
+                      <span className="block">{row.category}</span>
+                      <span>{row.crit}</span>
+                    </TableCell>
                     <TableCell className="text-xs font-semibold">{row.req}</TableCell>
                     {ranking.map((r) => {
                       const item = row.byVendor[r.vendor_name];
@@ -351,7 +486,17 @@ export default function VendorTBEPage() {
                           <div className="text-xs text-[#142B49]">
                             {item?.offered_value || "—"}
                           </div>
-                          {item && <StatusPill status={item.status} devType={item.deviation_type} />}
+                          {item && (
+                            <StatusPill
+                              status={item.status}
+                              devType={item.deviation_type}
+                            />
+                          )}
+                          {item?.explanation && item.status !== "Compliant" && (
+                            <p className="text-[10px] text-[#4B607F] max-w-[220px]">
+                              {item.explanation}
+                            </p>
+                          )}
                         </TableCell>
                       );
                     })}
@@ -376,42 +521,45 @@ export default function VendorTBEPage() {
               <TableHeader>
                 <TableRow>
                   <TableHead>Vendor</TableHead>
+                  <TableHead>Type</TableHead>
                   <TableHead>Parameter</TableHead>
-                  <TableHead>Suggested Question</TableHead>
+                  <TableHead>Clarification Question</TableHead>
                   <TableHead>Status</TableHead>
-                  <TableHead className="text-right print:hidden">Review</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
                 {clarifications.map((c) => (
                   <TableRow key={c.id}>
                     <TableCell className="font-medium text-xs">{c.vendor_name}</TableCell>
+                    <TableCell className="text-[11px] text-[#4B607F]">
+                      {c.clarification_type || "Technical"}
+                    </TableCell>
                     <TableCell className="text-xs">{c.parameter_name}</TableCell>
-                    <TableCell className="text-xs text-[#4B607F] max-w-md">
+                    <TableCell className="text-xs text-[#142B49] max-w-md">
                       {c.suggested_question}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const edited = window.prompt("Edit clarification question:", c.suggested_question);
+                          if (edited) void handleClarificationChange(c.id, undefined, edited);
+                        }}
+                        className="ml-2 text-[11px] text-[#2478D4] hover:underline"
+                      >
+                        Edit
+                      </button>
                     </TableCell>
                     <TableCell>
-                      <Badge variant="outline" className="text-[10px]">
-                        {c.review_status}
-                      </Badge>
-                    </TableCell>
-                    <TableCell className="text-right space-x-1 print:hidden">
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        onClick={() => handleClarificationDecision(c.id, "Approved")}
-                        className="h-6 px-2 text-[#21865B]"
+                      <select
+                        value={c.review_status}
+                        onChange={(e) => handleClarificationChange(c.id, e.target.value)}
+                        className="text-xs border border-[#DCE4EE] rounded px-2 py-1 bg-white"
                       >
-                        <Check className="w-3 h-3" />
-                      </Button>
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        onClick={() => handleClarificationDecision(c.id, "Rejected")}
-                        className="h-6 px-2 text-[#D64545]"
-                      >
-                        <X className="w-3 h-3" />
-                      </Button>
+                        {CLARIFICATION_STATUSES.map((st) => (
+                          <option key={st} value={st}>
+                            {st}
+                          </option>
+                        ))}
+                      </select>
                     </TableCell>
                   </TableRow>
                 ))}

@@ -32,7 +32,14 @@ class VendorCreate(BaseModel):
 
 
 class ClarificationDecision(BaseModel):
-    review_status: str  # Approved | Rejected
+    review_status: Optional[str] = None  # Draft | Reviewed | Sent | Responded | Resolved
+    suggested_question: Optional[str] = None
+
+
+class VendorUpdate(BaseModel):
+    name: str
+    contact_name: Optional[str] = None
+    contact_email: Optional[str] = None
 
 
 class AssistantQuery(BaseModel):
@@ -46,16 +53,30 @@ def list_vendors(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
+    from app.models import Document, VendorOffer, VendorParameter
+
     vendors = db.query(Vendor).filter(Vendor.project_id == project_id).all()
-    return [
-        {
+    out = []
+    for v in vendors:
+        offer = (
+            db.query(VendorOffer)
+            .filter(VendorOffer.project_id == project_id, VendorOffer.vendor_id == v.id)
+            .order_by(VendorOffer.version_number.desc())
+            .first()
+        )
+        doc = db.query(Document).filter(Document.id == offer.document_id).first() if offer and offer.document_id else None
+        param_count = db.query(VendorParameter).filter(VendorParameter.vendor_offer_id == offer.id).count() if offer else 0
+        out.append({
             "id": v.id,
             "name": v.name,
             "contact_name": v.contact_name,
             "contact_email": v.contact_email,
-        }
-        for v in vendors
-    ]
+            "has_offer": offer is not None and param_count > 0,
+            "upload_status": "Uploaded" if doc else "Not Uploaded",
+            "processing_status": doc.processing_status if doc else "Pending",
+            "parameter_count": param_count,
+        })
+    return out
 
 
 @router.post("/vendors")
@@ -64,9 +85,20 @@ def create_vendor(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
+    clean_name = payload.name.strip()
+    if not clean_name:
+        raise HTTPException(status_code=400, detail="Vendor name cannot be empty")
+    existing = (
+        db.query(Vendor)
+        .filter(Vendor.project_id == payload.project_id)
+        .all()
+    )
+    if any(v.name.strip().lower() == clean_name.lower() for v in existing):
+        raise HTTPException(status_code=400, detail=f"Vendor '{clean_name}' already exists in this project")
+
     v = Vendor(
         project_id=payload.project_id,
-        name=payload.name,
+        name=clean_name,
         contact_name=payload.contact_name,
         contact_email=payload.contact_email,
     )
@@ -74,6 +106,44 @@ def create_vendor(
     db.commit()
     db.refresh(v)
     return {"id": v.id, "name": v.name, "project_id": v.project_id}
+
+
+@router.patch("/vendors/{vendor_id}")
+def update_vendor(
+    vendor_id: int,
+    payload: VendorUpdate,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    v = db.query(Vendor).filter(Vendor.id == vendor_id).first()
+    if not v:
+        raise HTTPException(status_code=404, detail="Vendor not found")
+    v.name = payload.name.strip()
+    if payload.contact_name is not None:
+        v.contact_name = payload.contact_name
+    if payload.contact_email is not None:
+        v.contact_email = payload.contact_email
+    db.commit()
+    return {"id": v.id, "name": v.name}
+
+
+@router.delete("/vendors/{vendor_id}")
+def delete_vendor(
+    vendor_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    from app.models import VendorOffer
+
+    v = db.query(Vendor).filter(Vendor.id == vendor_id).first()
+    if not v:
+        raise HTTPException(status_code=404, detail="Vendor not found")
+    has_offers = db.query(VendorOffer).filter(VendorOffer.vendor_id == vendor_id).count()
+    if has_offers > 0:
+        raise HTTPException(status_code=400, detail="Cannot delete a vendor that has uploaded bid offers. Delete the bid document first.")
+    db.delete(v)
+    db.commit()
+    return {"deleted": True, "id": vendor_id}
 
 
 @router.post("/comparisons/run/{project_id}")
@@ -140,6 +210,7 @@ def get_comparison_results(
                 "required_value": r.required_value,
                 "offered_value": r.offered_value,
                 "criticality": r.criticality,
+                "category": r.category,
                 "status": r.status,
                 "deviation_type": r.deviation_type,
                 "undeclared_deviation": r.undeclared_deviation,
@@ -183,6 +254,7 @@ def list_clarifications(
             "submitted_value": c.submitted_value,
             "issue_description": c.issue_description,
             "evidence_reference": c.evidence_reference,
+            "clarification_type": c.clarification_type,
             "suggested_question": c.suggested_question,
             "review_status": c.review_status,
         }
@@ -200,9 +272,12 @@ def decide_clarification(
     q = db.query(ClarificationQuestion).filter(ClarificationQuestion.id == question_id).first()
     if not q:
         raise HTTPException(status_code=404, detail="Clarification question not found")
-    q.review_status = payload.review_status
+    if payload.review_status is not None:
+        q.review_status = payload.review_status
+    if payload.suggested_question is not None:
+        q.suggested_question = payload.suggested_question
     db.commit()
-    return {"id": q.id, "review_status": q.review_status}
+    return {"id": q.id, "review_status": q.review_status, "suggested_question": q.suggested_question}
 
 
 @router.post("/assistant/query")

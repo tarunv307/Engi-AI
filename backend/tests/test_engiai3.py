@@ -331,3 +331,75 @@ def test_real_uploaded_demo_pdfs_accuracy():
         assert len(pdf_doc) >= 2
         assert "Page 1 of" in pdf_doc[0].get_text()
         pdf_doc.close()
+
+    # Approve MDS and run TBE against real Vendor A & Vendor B PDFs
+    app_res = client.post(f"/api/v1/mds/{pid}/approve", headers=lead_headers)
+    assert app_res.status_code == 200
+
+    # Create a placeholder "Vendor OFFER" with no bid -> must NOT be ranked
+    client.post("/api/v1/vendors", headers=lead_headers, json={"project_id": pid, "name": "Vendor OFFER"})
+
+    tbe = client.post(f"/api/v1/comparisons/run/{pid}", headers=lead_headers)
+    assert tbe.status_code == 200
+    tbe_data = tbe.json()
+
+    ranked_names = [r["vendor_name"] for r in tbe_data["ranking"]]
+    assert "Vendor OFFER" not in ranked_names
+    assert ranked_names == ["Vendor A", "Vendor B"]
+
+    va_map = {r["parameter_key"]: r for r in tbe_data["results"] if r["vendor_name"] == "Vendor A"}
+    vb_map = {r["parameter_key"]: r for r in tbe_data["results"] if r["vendor_name"] == "Vendor B"}
+
+    # Vendor A checks
+    assert va_map["operating_temperature"]["status"] == "Compliant"
+    assert va_map["minimum_efficiency"]["status"] == "Compliant"  # 78% >= 75%
+    assert va_map["discharge_pressure"]["status"] == "Compliant"  # 12.0 bar(g) == 12.0 bar(g)
+    assert va_map["casing_material"]["status"] == "Compliant"
+    assert va_map["impeller_material"]["status"] == "Compliant"
+    assert va_map["npsh_available"]["status"] == "Compliant"  # NPSHa 5.5 - NPSHr 3.8 = 1.7m
+
+    # Vendor B checks
+    assert vb_map["operating_temperature"]["status"] == "Compliant"
+    assert vb_map["flow_rate"]["status"] == "Deviating"  # 145 vs 150
+    assert vb_map["differential_head"]["status"] == "Deviating"  # 120 vs 125
+    assert vb_map["minimum_efficiency"]["status"] == "Deviating"  # 72% < 75%
+    assert vb_map["npsh_available"]["status"] == "Missing"  # NPSHr Not stated
+
+    # Re-run TBE and confirm no duplicate clarifications & no clarifications for Compliant items
+    client.post(f"/api/v1/comparisons/run/{pid}", headers=lead_headers)
+    clars = client.get(f"/api/v1/projects/{pid}/clarifications", headers=lead_headers).json()
+    pairs = [(c["vendor_name"], c["parameter_name"]) for c in clars]
+    assert len(pairs) == len(set(pairs))
+    assert not any(c["vendor_name"] == "Vendor A" and c["parameter_name"] == "Minimum Efficiency" for c in clars)
+
+    # TBE PDF opens cleanly
+    tbe_pdf = client.get(f"/api/v1/projects/{pid}/reports/tbe/pdf")
+    assert tbe_pdf.status_code == 200
+    assert tbe_pdf.content.startswith(b"%PDF-")
+
+
+def test_pressure_basis_not_silently_mixed():
+    from app.models import MDSItem, VendorParameter
+    from app.services.tbe import evaluate_vendor_parameter
+
+    mds = MDSItem(
+        parameter_key="discharge_pressure",
+        parameter_name="Discharge Pressure",
+        required_value="12.0",
+        unit="bar(g)",
+        normalized_value=1200.0,
+        normalized_unit="kPa(g)",
+        criticality="Mandatory",
+    )
+    vp_abs = VendorParameter(
+        parameter_key="discharge_pressure",
+        parameter_name="Discharge Pressure",
+        offered_value="12.0",
+        unit="bar(a)",
+        normalized_value=1200.0,
+        normalized_unit="kPa(a)",
+        confidence_score=0.95,
+    )
+    status, _, _, explanation = evaluate_vendor_parameter(mds, vp_abs)
+    assert status == "Deviating"
+    assert "basis mismatch" in explanation.lower()
