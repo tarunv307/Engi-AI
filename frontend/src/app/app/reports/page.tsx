@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useEffect, useState } from "react";
 import { Download, Printer, FileBarChart2 } from "lucide-react";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -32,17 +32,6 @@ export default function ReportsCenterPage() {
     title: string;
     rows: Array<Record<string, string>>;
   } | null>(null);
-
-  const loadReport = useCallback(async () => {
-    try {
-      const res = await apiFetch<{ title: string; rows: Array<Record<string, string>> }>(
-        `/projects/${projectId}/reports/${selectedType}`
-      );
-      setReport(res);
-    } catch {
-      setReport(null);
-    }
-  }, [projectId, selectedType]);
 
   useEffect(() => {
     let active = true;

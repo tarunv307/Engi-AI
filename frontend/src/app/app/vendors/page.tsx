@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useCallback, useEffect, useMemo, useState } from "react";
+import Link from "next/link";
 import {
   FileUp,
   Play,
@@ -10,6 +11,7 @@ import {
   Check,
   X,
   AlertCircle,
+  ArrowRight,
 } from "lucide-react";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -240,6 +242,13 @@ export default function VendorTBEPage() {
           <Button variant="outline" onClick={() => window.print()} disabled={results.length === 0}>
             <Printer className="w-4 h-4 mr-1.5" /> PDF Report
           </Button>
+          {results.length > 0 && (
+            <Link href="/app/reports">
+              <Button className="bg-[#21865B] hover:bg-[#196A48] text-white">
+                Reports Center <ArrowRight className="w-4 h-4 ml-1.5" />
+              </Button>
+            </Link>
+          )}
         </div>
       </div>
 
