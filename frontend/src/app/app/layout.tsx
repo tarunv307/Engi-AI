@@ -13,6 +13,8 @@ import {
   Bot,
   ShieldAlert,
   History,
+  Archive,
+  Workflow,
   LogOut,
   Cpu,
   ChevronRight,
@@ -27,6 +29,8 @@ interface ProjectItem {
 
 const PRIMARY_NAV = [
   { href: "/app", label: "Dashboard", icon: LayoutDashboard },
+  { href: "/app/workflow", label: "Guided Workflow", icon: Workflow },
+  { href: "/app/history", label: "My Analyses", icon: Archive },
   { href: "/app/projects", label: "Projects", icon: FolderKanban },
   { href: "/app/documents", label: "Document Center", icon: FileUp },
   { href: "/app/review", label: "Engineering Review", icon: ClipboardCheck },

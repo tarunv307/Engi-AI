@@ -96,6 +96,9 @@ class Document(Base):
     mime_type = Column(String(120), nullable=True)
     file_size = Column(Integer, nullable=False, default=0)
     sha256_hash = Column(String(64), nullable=False, index=True)
+    storage_backend = Column(String(40), nullable=True)
+    storage_bucket = Column(String(120), nullable=True)
+    object_key = Column(String(500), nullable=True)
     storage_path = Column(String(500), nullable=False)
     vendor_id = Column(Integer, ForeignKey("vendors.id"), nullable=True)
     processing_status = Column(String(50), nullable=False, default="Uploaded")  # Uploaded, Queued, Processing, Completed, Failed
@@ -110,6 +113,9 @@ class DocumentVersion(Base):
     document_id = Column(Integer, ForeignKey("documents.id"), nullable=False, index=True)
     version_number = Column(Integer, nullable=False, default=1)
     sha256_hash = Column(String(64), nullable=False)
+    storage_backend = Column(String(40), nullable=True)
+    storage_bucket = Column(String(120), nullable=True)
+    object_key = Column(String(500), nullable=True)
     storage_path = Column(String(500), nullable=False)
     created_at = Column(DateTime, default=utc_now)
 

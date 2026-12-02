@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import shutil
 from typing import Any, Dict, List, Optional, Tuple
 
 import pandas as pd
@@ -24,24 +25,31 @@ CANONICAL_FIELD_MAP: Dict[str, Tuple[str, str]] = {
     "revision": ("revision", "Revision"),
     "rated flow rate": ("flow_rate", "Rated Flow Rate"),
     "rated flow": ("flow_rate", "Rated Flow Rate"),
+    "rated capacity": ("flow_rate", "Rated Flow Rate"),
     "flow rate": ("flow_rate", "Rated Flow Rate"),
     "flow rate (rated)": ("flow_rate", "Rated Flow Rate"),
     "capacity": ("flow_rate", "Rated Flow Rate"),
     "differential head": ("differential_head", "Differential Head"),
+    "total dynamic head": ("differential_head", "Differential Head"),
     "total head": ("differential_head", "Differential Head"),
+    "head (tdh)": ("differential_head", "Differential Head"),
     "head": ("differential_head", "Differential Head"),
     "suction pressure": ("suction_pressure", "Suction Pressure"),
     "discharge pressure": ("discharge_pressure", "Discharge Pressure"),
     "design pressure": ("discharge_pressure", "Discharge Pressure"),
     "operating temperature": ("operating_temperature", "Operating Temperature"),
+    "operating temp": ("operating_temperature", "Operating Temperature"),
     "design temperature": ("operating_temperature", "Operating Temperature"),
+    "design temp": ("operating_temperature", "Operating Temperature"),
     "specific gravity": ("specific_gravity", "Specific Gravity"),
     "required minimum efficiency": ("minimum_efficiency", "Minimum Efficiency"),
     "minimum efficiency": ("minimum_efficiency", "Minimum Efficiency"),
     "efficiency": ("minimum_efficiency", "Minimum Efficiency"),
     "npsh available": ("npsh_available", "NPSH Available"),
+    "npsha": ("npsh_available", "NPSH Available"),
     "npsh": ("npsh_available", "NPSH Available"),
     "npsh required": ("npsh_required", "NPSH Required"),
+    "npshr": ("npsh_required", "NPSH Required"),
     "liquid": ("liquid", "Liquid"),
     "process fluid": ("process_fluid", "Process Fluid"),
     "pump arrangement": ("pump_arrangement", "Pump Arrangement"),
@@ -51,8 +59,13 @@ CANONICAL_FIELD_MAP: Dict[str, Tuple[str, str]] = {
     "impeller material": ("impeller_material", "Impeller Material"),
     "seal arrangement": ("seal_arrangement", "Seal Arrangement"),
     "shaft seal type": ("seal_arrangement", "Seal Arrangement"),
+    "shaft seal": ("seal_arrangement", "Seal Arrangement"),
+    "mechanical seal": ("seal_arrangement", "Seal Arrangement"),
     "driver power": ("driver_power", "Driver Power"),
+    "motor rating": ("driver_power", "Driver Power"),
     "pump speed": ("pump_speed", "Pump Speed"),
+    "speed": ("pump_speed", "Pump Speed"),
+    "rpm": ("pump_speed", "Pump Speed"),
     "vendor": ("vendor", "Vendor"),
     "offer reference": ("offer_reference", "Offer Reference"),
     "design reference": ("design_reference", "Design Reference"),
@@ -148,21 +161,38 @@ def _compute_confidence(
     value: str,
     numeric_value: Optional[float],
     unit: Optional[str],
+    ocr_used: bool = False,
 ) -> float:
     v_low = value.lower()
     if v_low in ("not stated", "missing", "not provided", "tbd", ""):
         return 0.48
-    if "?" in value or "unclear" in v_low or "~" in value:
+    if "?" in value or "unclear" in v_low or "~" in value or "approx" in v_low or "tbc" in v_low:
         return 0.58
 
-    base = 0.89 if method == "table" else 0.82
+    base = 0.70 if ocr_used else (0.89 if method == "table" else 0.82)
     if in_canonical_map:
         base += 0.04
     if numeric_value is not None:
         base += 0.03 if unit else 0.01
     if len(value) > 45:
         base -= 0.04
-    return round(min(max(base, 0.40), 0.99), 2)
+    if ocr_used:
+        return round(min(max(base, 0.40), 0.79), 2)
+    # Never report 1.0 (100% confidence) by default for automated extraction
+    return round(min(max(base, 0.40), 0.98), 2)
+
+
+def _explain_flag(value: str, confidence: float, ocr_used: bool = False) -> Optional[str]:
+    v_low = (value or "").lower()
+    if v_low in ("not stated", "missing", "not provided", ""):
+        return "Value missing or marked as dash/not stated in source document."
+    if any(tok in v_low for tok in ("?", "~", "unclear", "tbd", "tbc", "approx")):
+        return "Ambiguous or tentative qualifier detected in extracted value."
+    if ocr_used and confidence < 0.80:
+        return "Extracted via OCR with confidence below 80%; verify against scanned page."
+    if confidence < 0.80:
+        return "Automated extraction confidence below 80% review threshold."
+    return None
 
 
 def classify_document(filename: str, pages: List[Dict[str, Any]]) -> Tuple[str, Optional[str]]:
@@ -288,13 +318,29 @@ def parse_document_pages(storage_path: str, filename: str) -> List[Dict[str, Any
             pass
 
         for idx, page in enumerate(doc, start=1):
-            text = page.get_text("text") or ""
+            text = (page.get_text("text") or "").strip()
+            ocr_used = False
+            if not text and shutil.which("tesseract"):
+                try:
+                    import io as _io
+                    import pytesseract
+                    from PIL import Image
+
+                    pix = page.get_pixmap(dpi=200)
+                    img = Image.open(_io.BytesIO(pix.tobytes("png")))
+                    ocr_txt = (pytesseract.image_to_string(img) or "").strip()
+                    if ocr_txt:
+                        text = ocr_txt
+                        ocr_used = True
+                except Exception:
+                    pass
             pages.append(
                 {
                     "page_number": idx,
                     "sheet_name": None,
-                    "raw_text": text.strip(),
+                    "raw_text": text,
                     "tables_json": plum_tables.get(idx),
+                    "ocr_used": ocr_used,
                 }
             )
         doc.close()
@@ -471,7 +517,9 @@ def extract_structured_parameters(
                     col1, raw_unit, raw_notes, parameter_key=p_key
                 )
                 norm_val, norm_unit = normalize_unit(val, unit, parameter_key=p_key)
-                conf = _compute_confidence("table", in_canon, val, num_val, unit)
+                page_ocr = bool(page.get("ocr_used"))
+                conf = _compute_confidence("table", in_canon, val, num_val, unit, ocr_used=page_ocr)
+                flag_reason = _explain_flag(val, conf, ocr_used=page_ocr)
 
                 snippet_parts = [c for c in cells if c and not _is_dash(c)]
                 snippet = " | ".join(snippet_parts)
@@ -488,8 +536,9 @@ def extract_structured_parameters(
                         "normalized_value": norm_val,
                         "normalized_unit": norm_unit,
                         "notes": notes,
-                        "extraction_method": "table_parser",
+                        "extraction_method": "ocr_table" if page_ocr else "table_parser",
                         "confidence_score": conf,
+                        "flag_reason": flag_reason,
                         "page_number": p_num,
                         "sheet_name": sheet_name,
                         "section_name": section_name,
@@ -522,7 +571,9 @@ def extract_structured_parameters(
                     continue
                 val, num_val, unit, notes = _split_value_unit_notes(raw_rhs, parameter_key=p_key)
                 norm_val, norm_unit = normalize_unit(val, unit, parameter_key=p_key)
-                conf = _compute_confidence("text", in_canon, val, num_val, unit)
+                page_ocr = bool(page.get("ocr_used"))
+                conf = _compute_confidence("text", in_canon, val, num_val, unit, ocr_used=page_ocr)
+                flag_reason = _explain_flag(val, conf, ocr_used=page_ocr)
                 seen_keys.add(p_key)
                 results.append(
                     {
@@ -535,8 +586,9 @@ def extract_structured_parameters(
                         "normalized_value": norm_val,
                         "normalized_unit": norm_unit,
                         "notes": notes,
-                        "extraction_method": "text_parser",
+                        "extraction_method": "ocr" if page_ocr else "text_parser",
                         "confidence_score": conf,
+                        "flag_reason": flag_reason,
                         "page_number": p_num,
                         "sheet_name": page.get("sheet_name"),
                         "section_name": f"Page {p_num}",
@@ -561,6 +613,7 @@ def extract_structured_parameters(
                 )
                 norm_val, norm_unit = normalize_unit(val, unit)
                 seen_keys.add(p_key)
+                llm_conf = round(min(max(float(item.get("confidence_score", 0.84)), 0.40), 0.98), 2)
                 results.append(
                     {
                         "parameter_key": p_key,
@@ -573,7 +626,8 @@ def extract_structured_parameters(
                         "normalized_unit": norm_unit,
                         "notes": notes,
                         "extraction_method": "llm",
-                        "confidence_score": float(item.get("confidence_score", 0.86)),
+                        "confidence_score": llm_conf,
+                        "flag_reason": _explain_flag(val, llm_conf),
                         "page_number": int(item.get("page_number", 1)),
                         "sheet_name": None,
                         "section_name": item.get("section_name"),

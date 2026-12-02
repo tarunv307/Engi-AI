@@ -13,7 +13,7 @@ from fastapi import (
     UploadFile,
     status,
 )
-from fastapi.responses import FileResponse
+from fastapi.responses import Response
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
@@ -36,6 +36,15 @@ from app.models import (
 )
 from app.services.extraction import classify_document, parse_document_pages
 from app.services.pipeline import execute_document_pipeline
+from app.services.storage import (
+    StorageError,
+    build_object_key,
+    delete_stored_file,
+    download_file_bytes,
+    materialize_temp_file,
+    object_exists,
+    upload_file_bytes,
+)
 from app.services.units import normalize_unit
 
 router = APIRouter(tags=["Documents & Extraction"])
@@ -80,26 +89,93 @@ async def upload_document(
         .first()
     )
     if existing:
+        if object_exists(
+            existing.storage_backend,
+            existing.storage_bucket,
+            existing.object_key,
+            existing.storage_path,
+        ):
+            return {
+                "document_id": existing.id,
+                "filename": existing.filename,
+                "category": existing.category,
+                "file_size": existing.file_size,
+                "sha256_hash": existing.sha256_hash,
+                "deduplicated": True,
+                "processing_status": existing.processing_status,
+            }
+
+        # Repair legacy/stale document whose underlying file was lost from ephemeral storage
+        repaired_key = build_object_key(project_id, ext)
+        try:
+            stored = upload_file_bytes(repaired_key, content, file.content_type)
+        except StorageError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+        latest_ver = (
+            db.query(DocumentVersion)
+            .filter(DocumentVersion.document_id == existing.id)
+            .order_by(DocumentVersion.version_number.desc())
+            .first()
+        )
+        next_ver_num = (latest_ver.version_number + 1) if latest_ver else 1
+
+        existing.storage_backend = stored["storage_backend"]
+        existing.storage_bucket = stored["storage_bucket"]
+        existing.object_key = stored["object_key"]
+        existing.storage_path = stored["storage_path"] or existing.storage_path
+        existing.file_size = len(content)
+        existing.mime_type = file.content_type or existing.mime_type
+        existing.processing_status = "Uploaded"
+
+        db.add(
+            DocumentVersion(
+                document_id=existing.id,
+                version_number=next_ver_num,
+                sha256_hash=sha256,
+                storage_backend=stored["storage_backend"],
+                storage_bucket=stored["storage_bucket"],
+                object_key=stored["object_key"],
+                storage_path=stored["storage_path"] or existing.storage_path,
+            )
+        )
+        db.add(
+            AuditEvent(
+                project_id=project_id,
+                actor_id=current_user.id,
+                actor_email=current_user.email,
+                actor_role=current_user.role_name,
+                action="DOCUMENT_REPAIRED",
+                entity_type="Document",
+                entity_id=existing.id,
+                details=f"Repaired missing storage object for '{safe_name}' ({stored['storage_backend']})",
+            )
+        )
+        db.commit()
+        db.refresh(existing)
         return {
             "document_id": existing.id,
             "filename": existing.filename,
             "category": existing.category,
             "file_size": existing.file_size,
             "sha256_hash": existing.sha256_hash,
-            "deduplicated": True,
+            "deduplicated": False,
+            "repaired": True,
             "processing_status": existing.processing_status,
         }
 
-    generated_name = f"{project_id}_{uuid.uuid4().hex}{ext}"
-    dest = os.path.join(settings.STORAGE_DIR, generated_name)
-    with open(dest, "wb") as f:
-        f.write(content)
+    obj_key = build_object_key(project_id, ext)
+    try:
+        stored = upload_file_bytes(obj_key, content, file.content_type)
+    except StorageError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
 
     detected_vendor_name: Optional[str] = None
     resolved_category = category
     if category == "Auto" or not category.strip():
         try:
-            preview_pages = parse_document_pages(dest, safe_name)
+            with materialize_temp_file(content, safe_name) as preview_path:
+                preview_pages = parse_document_pages(preview_path, safe_name)
         except Exception:
             preview_pages = []
         resolved_category, detected_vendor_name = classify_document(safe_name, preview_pages)
@@ -124,7 +200,10 @@ async def upload_document(
         mime_type=file.content_type,
         file_size=len(content),
         sha256_hash=sha256,
-        storage_path=dest,
+        storage_backend=stored["storage_backend"],
+        storage_bucket=stored["storage_bucket"],
+        object_key=stored["object_key"],
+        storage_path=stored["storage_path"] or "",
         vendor_id=resolved_vendor_id,
         processing_status="Uploaded",
         uploaded_by_id=current_user.id,
@@ -136,7 +215,10 @@ async def upload_document(
             document_id=doc.id,
             version_number=1,
             sha256_hash=sha256,
-            storage_path=dest,
+            storage_backend=stored["storage_backend"],
+            storage_bucket=stored["storage_bucket"],
+            object_key=stored["object_key"],
+            storage_path=stored["storage_path"] or "",
         )
     )
     db.add(
@@ -210,6 +292,11 @@ def delete_document(
         raise HTTPException(status_code=404, detail="Document not found")
     verify_project_access(db, doc.project_id, current_user)
 
+    versions = db.query(DocumentVersion).filter(DocumentVersion.document_id == doc.id).all()
+    objects_to_delete = [(doc.storage_backend, doc.storage_bucket, doc.object_key, doc.storage_path)] + [
+        (v.storage_backend, v.storage_bucket, v.object_key, v.storage_path) for v in versions
+    ]
+
     param_ids = [
         p.id for p in db.query(ExtractedParameter).filter(ExtractedParameter.document_id == doc.id).all()
     ]
@@ -227,6 +314,8 @@ def delete_document(
 
     db.delete(doc)
     db.commit()
+    for backend, bucket, key, path in objects_to_delete:
+        delete_stored_file(backend, bucket, key, path)
     return {"deleted": True, "id": document_id}
 
 
@@ -518,12 +607,19 @@ def download_original_document(
     if not doc:
         raise HTTPException(status_code=404, detail="Document file not found")
     verify_project_access(db, doc.project_id, current_user)
-    if not os.path.exists(doc.storage_path):
-        raise HTTPException(status_code=404, detail="Document file not found")
-    return FileResponse(
-        path=doc.storage_path,
-        filename=doc.filename,
+    try:
+        raw_bytes = download_file_bytes(
+            doc.storage_backend,
+            doc.storage_bucket,
+            doc.object_key,
+            doc.storage_path,
+        )
+    except StorageError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return Response(
+        content=raw_bytes,
         media_type=doc.mime_type or "application/octet-stream",
+        headers={"Content-Disposition": f'inline; filename="{doc.filename}"'},
     )
 
 

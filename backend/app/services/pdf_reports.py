@@ -564,3 +564,212 @@ def generate_engineering_pdf(db: Session, project_id: int, report_type: str) -> 
         canvasmaker=lambda *args, **kwargs: NumberedCanvas(*args, footer_meta=footer_meta, **kwargs),
     )
     return buf.getvalue()
+
+
+def generate_temporary_engineering_pdf(payload: Dict[str, Any], report_type: str) -> bytes:
+    """
+    Generate a ReportLab engineering PDF directly from in-memory Temporary Analysis data
+    without persisting anything to the database or filesystem.
+    """
+    if report_type not in REPORT_TITLES:
+        raise ValueError(f"Unsupported report type '{report_type}'")
+
+    project_code = str(payload.get("project_code") or "TEMP-SESSION")
+    project_name = str(payload.get("project_name") or "Temporary Centrifugal Pump Analysis")
+    equipment_type = str(payload.get("equipment_type") or "Centrifugal Pump")
+    applicable_code = str(payload.get("applicable_code") or "API 610 (Configurable)")
+    approver_name = payload.get("approver_name")
+    approver_role = payload.get("approver_role")
+    is_approved = bool(payload.get("mds_approved"))
+
+    extracted = payload.get("extracted") or []
+    val_issues = payload.get("validation_issues") or []
+    mds_items = payload.get("mds_items") or []
+    tbe = payload.get("tbe") or {}
+    ranking = tbe.get("ranking") or []
+    comp_results = tbe.get("results") or []
+    deviations = tbe.get("deviations") or []
+    clarifications = tbe.get("clarifications") or []
+
+    is_landscape = report_type in ("tbe", "vendor_comparison", "complete")
+    pagesize = landscape(A4) if is_landscape else A4
+    page_w, _ = pagesize
+    usable_w = page_w - 30 * mm
+    now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    title = REPORT_TITLES[report_type]
+    doc_no = f"ENGIAI-{project_code}-{report_type.upper()}-001"
+    approval_status = "Approved" if is_approved else "PENDING ENGINEERING APPROVAL"
+
+    st = _styles()
+    story: List[Any] = []
+    story.append(Spacer(1, 10 * mm))
+    story.append(Paragraph("ENGIAI 3.0  |  TEMPORARY SESSION REPORT (NOT PERSISTED)", st["brand"]))
+    story.append(Spacer(1, 4 * mm))
+    story.append(Paragraph(title, st["cover_title"]))
+    story.append(Spacer(1, 3 * mm))
+    story.append(Paragraph(f"Project: {project_name} ({project_code})  •  Equipment: {equipment_type}", st["cover_sub"]))
+    story.append(Spacer(1, 8 * mm))
+
+    ctrl_rows = [
+        [_p("Document Control Field", st["cell_hdr"]), _p("Record Value", st["cell_hdr"])],
+        [_p("Analysis Mode", st["cell_bold"]), _p("Temporary Analysis (Not retained in persistent storage)", st["cell"])],
+        [_p("Project Name & Code", st["cell_bold"]), _p(f"{project_name} ({project_code})", st["cell"])],
+        [_p("Applicable Code", st["cell_bold"]), _p(applicable_code, st["cell"])],
+        [_p("Document Number", st["cell_bold"]), _p(doc_no, st["cell"])],
+        [_p("Approval Status", st["cell_bold"]), _p(approval_status, st["cell"])],
+        [_p("Generated Date", st["cell_bold"]), _p(now_str, st["cell"])],
+        [_p("Approved By", st["cell_bold"]), _p(f"{approver_name} ({approver_role})" if is_approved and approver_name else "PENDING ENGINEERING APPROVAL", st["cell"])],
+    ]
+    story.append(_styled_table(ctrl_rows, [usable_w * 0.32, usable_w * 0.68]))
+    story.append(PageBreak())
+
+    def _add_mds():
+        story.append(Paragraph("Mechanical Data Sheet (MDS)", st["h2"]))
+        if not mds_items:
+            story.append(Paragraph("No MDS items drafted.", st["body"]))
+            return
+        rows = [[
+            _p("Group", st["cell_hdr"]), _p("Parameter", st["cell_hdr"]), _p("Required", st["cell_hdr"]),
+            _p("Unit", st["cell_hdr"]), _p("SI Normalized", st["cell_hdr"]), _p("Criticality", st["cell_hdr"]),
+            _p("Source", st["cell_hdr"]), _p("Status", st["cell_hdr"]),
+        ]]
+        for i in mds_items:
+            nv, nu = normalize_unit(str(i.get("required_value", "")), i.get("unit"), parameter_key=i.get("parameter_key"))
+            rows.append([
+                _p(i.get("parameter_group"), st["cell"]),
+                _p(i.get("parameter_name"), st["cell_bold"]),
+                _p(i.get("required_value"), st["cell"]),
+                _p(i.get("unit") or "—", st["cell"]),
+                _p(f"{nv} {nu or ''}".strip() if nv is not None else "—", st["cell"]),
+                _p(i.get("criticality"), st["cell"]),
+                _p(f"{i.get('source_document') or '—'} p.{i.get('source_page') or '—'}", st["cell"]),
+                _p("Approved" if (is_approved or i.get("approved")) else "Draft", st["cell"]),
+            ])
+        story.append(_styled_table(rows, [usable_w * w for w in (0.14, 0.16, 0.14, 0.08, 0.13, 0.10, 0.16, 0.09)]))
+
+    def _add_ext():
+        story.append(Paragraph("Extracted Engineering Parameters & Source Evidence", st["h2"]))
+        if not extracted:
+            story.append(Paragraph("No extracted parameters.", st["body"]))
+            return
+        rows = [[
+            _p("Document", st["cell_hdr"]), _p("Parameter", st["cell_hdr"]), _p("Value", st["cell_hdr"]),
+            _p("Unit", st["cell_hdr"]), _p("SI Value", st["cell_hdr"]), _p("Confidence", st["cell_hdr"]),
+            _p("Review Status", st["cell_hdr"]), _p("Source Evidence", st["cell_hdr"]),
+        ]]
+        for p in extracted:
+            nv = p.get("normalized_value")
+            nu = p.get("normalized_unit") or ""
+            rows.append([
+                _p(p.get("document_filename"), st["cell"]),
+                _p(p.get("parameter_name"), st["cell_bold"]),
+                _p(p.get("original_value") or p.get("value"), st["cell"]),
+                _p(p.get("original_unit") or "—", st["cell"]),
+                _p(f"{nv} {nu}".strip() if nv is not None else "—", st["cell"]),
+                _p(f"{int(float(p.get('confidence_score', 0)) * 100)}%", st["cell"]),
+                _p(p.get("review_status"), st["cell"]),
+                _p(f"p.{p.get('page_number', 1)} | {(p.get('snippet') or '')[:90]}", st["cell"]),
+            ])
+        story.append(_styled_table(rows, [usable_w * w for w in (0.14, 0.14, 0.11, 0.07, 0.11, 0.08, 0.11, 0.24)]))
+
+    def _add_val():
+        story.append(Paragraph("Deterministic Engineering Validation", st["h2"]))
+        if not val_issues:
+            story.append(Paragraph("All deterministic engineering checks passed.", st["body"]))
+            return
+        rows = [[_p("Rule ID", st["cell_hdr"]), _p("Parameter", st["cell_hdr"]), _p("Severity", st["cell_hdr"]), _p("Inputs", st["cell_hdr"]), _p("Explanation", st["cell_hdr"])]]
+        for v in val_issues:
+            rows.append([
+                _p(v.get("rule_id"), st["cell_bold"]),
+                _p(v.get("parameter_key"), st["cell"]),
+                _p(v.get("severity"), st["cell"]),
+                _p(v.get("input_values") or "—", st["cell"]),
+                _p(v.get("explanation"), st["cell"]),
+            ])
+        story.append(_styled_table(rows, [usable_w * w for w in (0.14, 0.18, 0.12, 0.22, 0.34)]))
+
+    def _add_tbe():
+        story.append(Paragraph("Vendor Technical Bid Evaluation (TBE)", st["h2"]))
+        if not comp_results:
+            story.append(Paragraph("No vendor comparison executed yet.", st["body"]))
+            return
+        if ranking:
+            r_rows = [[_p("Rank", st["cell_hdr"]), _p("Vendor", st["cell_hdr"]), _p("Weighted Score", st["cell_hdr"]), _p("Hard Fail", st["cell_hdr"]), _p("Compliant", st["cell_hdr"]), _p("Deviating", st["cell_hdr"]), _p("Missing", st["cell_hdr"])]]
+            for idx, rk in enumerate(ranking, start=1):
+                cnts = rk.get("counts", {})
+                r_rows.append([
+                    _p(f"#{idx}", st["cell_bold"]), _p(rk.get("vendor_name"), st["cell_bold"]),
+                    _p(f"{rk.get('score_pct')}% ({rk.get('awarded')}/{rk.get('max_score')})", st["cell"]),
+                    _p("Yes" if rk.get("hard_failed") else "No", st["cell"]),
+                    _p(cnts.get("Compliant", 0), st["cell"]), _p(cnts.get("Deviating", 0), st["cell"]), _p(cnts.get("Missing", 0), st["cell"]),
+                ])
+            story.append(_styled_table(r_rows, [usable_w * w for w in (0.08, 0.24, 0.20, 0.12, 0.12, 0.12, 0.12)]))
+            story.append(Spacer(1, 5 * mm))
+        c_rows = [[_p("Vendor", st["cell_hdr"]), _p("Parameter", st["cell_hdr"]), _p("Required", st["cell_hdr"]), _p("Offered", st["cell_hdr"]), _p("Status", st["cell_hdr"]), _p("Deviation", st["cell_hdr"]), _p("Explanation", st["cell_hdr"])]]
+        for c in comp_results:
+            c_rows.append([
+                _p(c.get("vendor_name"), st["cell_bold"]), _p(c.get("parameter_name"), st["cell_bold"]),
+                _p(c.get("required_value"), st["cell"]), _p(c.get("offered_value") or "Not Specified", st["cell"]),
+                _p(c.get("status"), st["cell"]), _p(c.get("deviation_type") or "—", st["cell"]), _p(c.get("explanation") or "—", st["cell"]),
+            ])
+        story.append(_styled_table(c_rows, [usable_w * w for w in (0.12, 0.14, 0.13, 0.13, 0.11, 0.10, 0.27)]))
+
+    def _add_devs():
+        story.append(Paragraph("Vendor Deviation Register", st["h2"]))
+        if not deviations:
+            story.append(Paragraph("No deviations recorded.", st["body"]))
+            return
+        rows = [[_p("Vendor", st["cell_hdr"]), _p("Parameter", st["cell_hdr"]), _p("Severity", st["cell_hdr"]), _p("Description", st["cell_hdr"])]]
+        for d in deviations:
+            rows.append([_p(d.get("vendor_name"), st["cell_bold"]), _p(d.get("parameter_name"), st["cell_bold"]), _p(d.get("severity"), st["cell"]), _p(d.get("description"), st["cell"])])
+        story.append(_styled_table(rows, [usable_w * w for w in (0.18, 0.20, 0.14, 0.48)]))
+
+    def _add_clars():
+        story.append(Paragraph("Vendor Clarification Questions", st["h2"]))
+        if not clarifications:
+            story.append(Paragraph("No clarification questions generated.", st["body"]))
+            return
+        rows = [[_p("Vendor", st["cell_hdr"]), _p("Parameter", st["cell_hdr"]), _p("Requirement", st["cell_hdr"]), _p("Submitted", st["cell_hdr"]), _p("Question", st["cell_hdr"]), _p("Status", st["cell_hdr"])]]
+        for q in clarifications:
+            rows.append([_p(q.get("vendor_name"), st["cell_bold"]), _p(q.get("parameter_name"), st["cell_bold"]), _p(q.get("original_requirement"), st["cell"]), _p(q.get("submitted_value") or "Not Submitted", st["cell"]), _p(q.get("suggested_question"), st["cell"]), _p(q.get("review_status") or "Draft", st["cell"])])
+        story.append(_styled_table(rows, [usable_w * w for w in (0.12, 0.14, 0.14, 0.14, 0.36, 0.10)]))
+
+    if report_type == "mds":
+        _add_mds()
+    elif report_type == "extracted_data":
+        _add_ext()
+    elif report_type == "validation":
+        _add_val()
+    elif report_type in ("tbe", "vendor_comparison"):
+        _add_mds()
+        story.append(PageBreak())
+        _add_tbe()
+        story.append(PageBreak())
+        _add_devs()
+        story.append(Spacer(1, 5 * mm))
+        _add_clars()
+    elif report_type == "deviations":
+        _add_devs()
+    elif report_type == "clarifications":
+        _add_clars()
+    elif report_type == "complete":
+        _add_mds()
+        story.append(PageBreak())
+        _add_ext()
+        story.append(PageBreak())
+        _add_val()
+        story.append(PageBreak())
+        _add_tbe()
+        story.append(PageBreak())
+        _add_devs()
+        story.append(Spacer(1, 5 * mm))
+        _add_clars()
+
+    buf = io.BytesIO()
+    pdf_doc = SimpleDocTemplate(
+        buf, pagesize=pagesize, leftMargin=15 * mm, rightMargin=15 * mm, topMargin=18 * mm, bottomMargin=18 * mm,
+        title=title, author="EngiAI 3.0",
+    )
+    footer_meta = {"title": title, "project_code": project_code, "doc_no": doc_no, "timestamp": now_str}
+    pdf_doc.build(story, canvasmaker=lambda *args, **kwargs: NumberedCanvas(*args, footer_meta=footer_meta, **kwargs))
+    return buf.getvalue()

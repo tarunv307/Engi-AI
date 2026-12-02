@@ -1,7 +1,7 @@
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.api.v1 import auth, documents, engineering, procurement, projects
+from app.api.v1 import analyses, auth, documents, engineering, procurement, projects, temporary
 from app.core.config import get_settings
 from app.core.database import Base, SessionLocal, check_database_health, engine
 from app.core.security import hash_password
@@ -30,6 +30,8 @@ app.include_router(projects.router, prefix=settings.API_V1_PREFIX)
 app.include_router(documents.router, prefix=settings.API_V1_PREFIX)
 app.include_router(engineering.router, prefix=settings.API_V1_PREFIX)
 app.include_router(procurement.router, prefix=settings.API_V1_PREFIX)
+app.include_router(temporary.router, prefix=settings.API_V1_PREFIX)
+app.include_router(analyses.router, prefix=settings.API_V1_PREFIX)
 
 
 def seed_initial_data():

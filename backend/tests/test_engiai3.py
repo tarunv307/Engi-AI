@@ -582,3 +582,467 @@ def test_clarification_lifecycle_preserves_history_across_tbe_reruns():
 
     events = client.get(f"/api/v1/audit-events?project_id={pid}", headers=lead_headers).json()
     assert any(e["action"] == "CLARIFICATION_RESOLVED" for e in events)
+
+
+def test_production_requires_persistent_storage(monkeypatch):
+    from app.core.config import get_settings
+    from app.services.storage import StorageError, active_storage_backend
+
+    monkeypatch.setenv("ENVIRONMENT", "production")
+    monkeypatch.setenv("JWT_SECRET_KEY", "test-prod-secret-32-chars-minimum-ok")
+    monkeypatch.setenv("SUPABASE_SERVICE_ROLE_KEY", "")
+    monkeypatch.setenv("SUPABASE_S3_ENDPOINT", "")
+    monkeypatch.setenv("SUPABASE_S3_ACCESS_KEY_ID", "")
+    monkeypatch.setenv("SUPABASE_S3_SECRET_ACCESS_KEY", "")
+    get_settings.cache_clear()
+    try:
+        try:
+            active_storage_backend()
+            assert False, "Expected StorageError when Supabase Storage is unconfigured in production"
+        except StorageError:
+            pass
+    finally:
+        get_settings.cache_clear()
+
+
+def test_supabase_storage_survives_ephemeral_disk_wipe(monkeypatch):
+    import httpx
+    from app.core.config import get_settings
+    from app.core.database import SessionLocal
+    from app.models import Document
+
+    bucket_store = {}
+
+    def fake_request(method, url, headers=None, content=None, timeout=30.0):
+        key = url.split("/storage/v1/s3/")[-1]
+        if method == "PUT":
+            bucket_store[key] = bytes(content or b"")
+            return httpx.Response(200, request=httpx.Request(method, url))
+        if method == "GET":
+            if key not in bucket_store:
+                return httpx.Response(404, request=httpx.Request(method, url))
+            return httpx.Response(200, content=bucket_store[key], request=httpx.Request(method, url))
+        if method == "HEAD":
+            code = 200 if key in bucket_store else 404
+            return httpx.Response(code, request=httpx.Request(method, url))
+        if method == "DELETE":
+            bucket_store.pop(key, None)
+            return httpx.Response(204, request=httpx.Request(method, url))
+        return httpx.Response(405, request=httpx.Request(method, url))
+
+    monkeypatch.setenv("SUPABASE_S3_ENDPOINT", "https://example.storage.supabase.co/storage/v1/s3")
+    monkeypatch.setenv("SUPABASE_S3_ACCESS_KEY_ID", "test-access-key")
+    monkeypatch.setenv("SUPABASE_S3_SECRET_ACCESS_KEY", "test-secret-key")
+    monkeypatch.setenv("SUPABASE_STORAGE_BUCKET", "test-bucket")
+    monkeypatch.setattr(httpx, "request", fake_request)
+    get_settings.cache_clear()
+
+    try:
+        lead_headers = _auth_headers("lead_test@engiai.io", role="Lead Engineer")
+        proj = client.post(
+            "/api/v1/projects",
+            headers=lead_headers,
+            json={"code": f"PRJ-STG-{int(time.time()*1000)}", "name": "Storage Persistence Test"},
+        ).json()
+        pid = proj["id"]
+
+        payload_bytes = (
+            b"Flow Rate: 160 m3/h\n"
+            b"Differential Head: 110 m\n"
+            b"Discharge Pressure: 14 bar(g)\n"
+            b"Operating Temperature: 75 C\n"
+            b"Casing Material: ASTM A216 WCB\n"
+        )
+        up = client.post(
+            "/api/v1/documents/upload",
+            headers=lead_headers,
+            data={"project_id": str(pid), "category": "Process Data Sheet"},
+            files={"file": ("remote_pds.txt", io.BytesIO(payload_bytes), "text/plain")},
+        )
+        assert up.status_code == 200
+        doc_id = up.json()["document_id"]
+        assert len(bucket_store) == 1
+
+        # Confirm DB recorded supabase_s3 metadata and no local file exists
+        db = SessionLocal()
+        doc = db.query(Document).filter(Document.id == doc_id).first()
+        assert doc.storage_backend == "supabase_s3"
+        assert doc.storage_bucket == "test-bucket"
+        assert doc.object_key.startswith(f"projects/{pid}/")
+        assert not os.path.exists(doc.storage_path)
+        db.close()
+
+        # Processing works without any local disk file
+        proc = client.post(f"/api/v1/projects/{pid}/process-all", headers=lead_headers)
+        assert proc.status_code == 200
+        assert proc.json()["processed"][0]["status"] == "Completed"
+        assert proc.json()["processed"][0]["extracted_count"] >= 5
+
+        # Original download fetches bytes from remote store
+        dl = client.get(f"/api/v1/documents/{doc_id}/file", headers=lead_headers)
+        assert dl.status_code == 200
+        assert dl.content == payload_bytes
+
+        # Delete removes object from remote store too
+        delete_res = client.delete(f"/api/v1/documents/{doc_id}", headers=lead_headers)
+        assert delete_res.status_code == 200
+        assert len(bucket_store) == 0
+    finally:
+        get_settings.cache_clear()
+
+
+def test_deduplication_repairs_legacy_missing_file():
+    from app.core.database import SessionLocal
+    from app.models import Document
+
+    lead_headers = _auth_headers("lead_test@engiai.io", role="Lead Engineer")
+    proj = client.post(
+        "/api/v1/projects",
+        headers=lead_headers,
+        json={"code": f"PRJ-REP-{int(time.time()*1000)}", "name": "Legacy Repair Test"},
+    ).json()
+    pid = proj["id"]
+
+    file_bytes = (
+        b"Flow Rate: 155 m3/h\n"
+        b"Differential Head: 120 m\n"
+        b"Discharge Pressure: 12 bar(g)\n"
+        b"Operating Temperature: 80 C\n"
+        b"Casing Material: SS316\n"
+    )
+    up1 = client.post(
+        "/api/v1/documents/upload",
+        headers=lead_headers,
+        data={"project_id": str(pid), "category": "Process Data Sheet"},
+        files={"file": ("legacy_pds.txt", io.BytesIO(file_bytes), "text/plain")},
+    )
+    assert up1.status_code == 200
+    doc_id = up1.json()["document_id"]
+
+    # Simulate legacy ephemeral Render record whose /app/storage file is gone
+    db = SessionLocal()
+    doc = db.query(Document).filter(Document.id == doc_id).first()
+    if os.path.exists(doc.storage_path):
+        os.remove(doc.storage_path)
+    doc.storage_backend = None
+    doc.storage_bucket = None
+    doc.object_key = None
+    doc.storage_path = "/app/storage/missing_legacy_file.txt"
+    doc.processing_status = "Failed"
+    db.commit()
+    db.close()
+
+    # Re-uploading identical bytes repairs the stale record instead of returning broken deduplicated=True
+    up2 = client.post(
+        "/api/v1/documents/upload",
+        headers=lead_headers,
+        data={"project_id": str(pid), "category": "Process Data Sheet"},
+        files={"file": ("legacy_pds.txt", io.BytesIO(file_bytes), "text/plain")},
+    )
+    assert up2.status_code == 200
+    body = up2.json()
+    assert body["document_id"] == doc_id
+    assert body["deduplicated"] is False
+    assert body["repaired"] is True
+    assert body["processing_status"] == "Uploaded"
+
+    proc = client.post(f"/api/v1/projects/{pid}/process-all", headers=lead_headers)
+    assert proc.status_code == 200
+    assert proc.json()["processed"][0]["status"] == "Completed"
+    dl = client.get(f"/api/v1/documents/{doc_id}/file", headers=lead_headers)
+    assert dl.status_code == 200
+    assert dl.content == file_bytes
+
+
+def test_temporary_mode_no_persistence_and_cleanup():
+    import json
+    import tempfile
+    from app.core.config import get_settings
+    from app.core.database import SessionLocal
+    from app.models import Document, ExtractedParameter, Project
+
+    settings = get_settings()
+    db = SessionLocal()
+    proj_before = db.query(Project).count()
+    doc_before = db.query(Document).count()
+    ext_before = db.query(ExtractedParameter).count()
+    db.close()
+    storage_before = set(os.listdir(settings.STORAGE_DIR))
+
+    lead_headers = _auth_headers("lead_test@engiai.io", role="Lead Engineer")
+    pds_bytes = (
+        b"Flow Rate: 150 m3/h\n"
+        b"Differential Head: 125 m\n"
+        b"Discharge Pressure: 12 bar(g)\n"
+        b"Operating Temperature: ~80 C\n"
+        b"Casing Material: ASTM A216 WCB\n"
+    )
+    spec_bytes = (
+        b"Project Specification\n"
+        b"Differential Head: 140 m\n"
+        b"Impeller Material: SS316\n"
+    )
+    tmpl_bytes = (
+        b"Mechanical Data Sheet Template\n"
+        b"Rated Flow Rate: Required\n"
+        b"Differential Head: Required\n"
+        b"Discharge Pressure: Required\n"
+        b"Casing Material: Required\n"
+    )
+
+    ex_res = client.post(
+        "/api/v1/temporary/extract",
+        headers=lead_headers,
+        files=[
+            ("files", ("pds.txt", io.BytesIO(pds_bytes), "text/plain")),
+            ("files", ("spec.txt", io.BytesIO(spec_bytes), "text/plain")),
+            ("files", ("mds_template.txt", io.BytesIO(tmpl_bytes), "text/plain")),
+        ],
+    )
+    assert ex_res.status_code == 200
+    data = ex_res.json()
+    assert data["mode"] == "temporary"
+    assert data["retained"] is False
+    assert "NOT saved" in data["notice"]
+
+    # Confidence never defaults to 1.0, uncertain (~80) and conflicts are flagged Needs Review with explanation
+    extracted = data["extracted"]
+    assert all(p["confidence_score"] < 1.0 for p in extracted)
+    flagged = [p for p in extracted if p["review_status"] == "Needs Review"]
+    assert len(flagged) >= 2
+    assert all(p["flag_reason"] for p in flagged)
+    assert any(v["severity"] == "Conflict" and v["parameter_key"] == "differential_head" for v in data["validation_issues"])
+
+    # Temporary directory cleaned up and ZERO DB/storage persistence occurred
+    leftover_tmps = [d for d in os.listdir(tempfile.gettempdir()) if d.startswith("engiai_")]
+    assert leftover_tmps == []
+    db = SessionLocal()
+    assert db.query(Project).count() == proj_before
+    assert db.query(Document).count() == doc_before
+    assert db.query(ExtractedParameter).count() == ext_before
+    db.close()
+    assert set(os.listdir(settings.STORAGE_DIR)) == storage_before
+
+    # Evaluating vendors before MDS approval must be blocked (400)
+    vendor_bytes = b"Vendor Alpha Technical Offer\nFlow Rate: 150 m3/h\nDifferential Head: 125 m\n"
+    blocked = client.post(
+        "/api/v1/temporary/evaluate-vendors",
+        headers=lead_headers,
+        data={"mds_items_json": json.dumps(data["mds_items"]), "mds_approved": "false"},
+        files=[("files", ("vendor_alpha.txt", io.BytesIO(vendor_bytes), "text/plain"))],
+    )
+    assert blocked.status_code == 400
+
+    # Approve MDS and run deterministic vendor evaluation twice -> identical results
+    eval1 = client.post(
+        "/api/v1/temporary/evaluate-vendors",
+        headers=lead_headers,
+        data={"mds_items_json": json.dumps(data["mds_items"]), "mds_approved": "true"},
+        files=[("files", ("vendor_alpha.txt", io.BytesIO(vendor_bytes), "text/plain"))],
+    )
+    eval2 = client.post(
+        "/api/v1/temporary/evaluate-vendors",
+        headers=lead_headers,
+        data={"mds_items_json": json.dumps(data["mds_items"]), "mds_approved": "true"},
+        files=[("files", ("vendor_alpha.txt", io.BytesIO(vendor_bytes), "text/plain"))],
+    )
+    assert eval1.status_code == 200 and eval2.status_code == 200
+    assert eval1.json()["tbe"]["ranking"] == eval2.json()["tbe"]["ranking"]
+
+    # Temporary PDF report generation returns %PDF without DB persistence
+    pdf_res = client.post(
+        "/api/v1/temporary/report/pdf",
+        headers=lead_headers,
+        json={
+            "report_type": "complete",
+            "session": {
+                "project_code": "TEMP-001",
+                "project_name": "Temp Pump Check",
+                "mds_approved": True,
+                "approver_name": "Lead Engineer",
+                "approver_role": "Lead Engineer",
+                "extracted": data["extracted"],
+                "validation_issues": data["validation_issues"],
+                "mds_items": data["mds_items"],
+                "tbe": eval1.json()["tbe"],
+            },
+        },
+    )
+    assert pdf_res.status_code == 200
+    assert pdf_res.content.startswith(b"%PDF")
+    assert set(os.listdir(settings.STORAGE_DIR)) == storage_before
+
+
+def test_save_analysis_reopen_and_delete_cleanup():
+    import json
+
+    lead_headers = _auth_headers("lead_test@engiai.io", role="Lead Engineer")
+    pds_bytes = (
+        b"Flow Rate: 150 m3/h\n"
+        b"Differential Head: 125 m\n"
+        b"Discharge Pressure: 12 bar(g)\n"
+        b"Operating Temperature: 80 C\n"
+        b"Casing Material: ASTM A216 WCB\n"
+    )
+    vendor_bytes = (
+        b"Vendor Beta Technical Offer\n"
+        b"Flow Rate: 150 m3/h\n"
+        b"Differential Head: 125 m\n"
+        b"Discharge Pressure: 12 bar(g)\n"
+        b"Operating Temperature: 80 C\n"
+        b"Casing Material: Carbon Steel\n"
+    )
+    ex = client.post(
+        "/api/v1/temporary/extract",
+        headers=lead_headers,
+        files=[("files", ("saved_pds.txt", io.BytesIO(pds_bytes), "text/plain"))],
+    ).json()
+    ev = client.post(
+        "/api/v1/temporary/evaluate-vendors",
+        headers=lead_headers,
+        data={"mds_items_json": json.dumps(ex["mds_items"]), "mds_approved": "true"},
+        files=[("files", ("vendor_beta.txt", io.BytesIO(vendor_bytes), "text/plain"))],
+    ).json()
+
+    code = f"SAV-{int(time.time()*1000)}"
+    save_res = client.post(
+        "/api/v1/temporary/save",
+        headers=lead_headers,
+        json={
+            "project_code": code,
+            "project_name": "Saved Centrifugal Pump Analysis",
+            "documents": ex["documents"],
+            "vendor_documents": ev["vendor_documents"],
+            "extracted": ex["extracted"],
+            "validation_issues": ex["validation_issues"],
+            "mds_items": ex["mds_items"],
+            "mds_approved": True,
+            "tbe": ev["tbe"],
+        },
+    )
+    assert save_res.status_code == 200
+    pid = save_res.json()["project_id"]
+
+    # Appears in My Analyses / Project History with documents & reports
+    hist = client.get("/api/v1/analyses", headers=lead_headers).json()
+    match = next(h for h in hist if h["project_id"] == pid)
+    assert match["analysis_status"] == "TBE Evaluated"
+    assert len(match["documents"]) == 2
+    assert all(d["file_available"] for d in match["documents"])
+    assert "complete" in match["available_reports"]
+
+    # Reopen returns project + docs + MDS status without re-uploading
+    reopened = client.get(f"/api/v1/analyses/{pid}", headers=lead_headers)
+    assert reopened.status_code == 200
+    assert reopened.json()["mds_status"] == "Locked"
+
+    # Original file & PDF report download work on saved analysis
+    doc_id = match["documents"][0]["id"]
+    orig_dl = client.get(f"/api/v1/documents/{doc_id}/file", headers=lead_headers)
+    assert orig_dl.status_code == 200
+    assert orig_dl.content == pds_bytes
+    rep_dl = client.get(f"/api/v1/projects/{pid}/reports/complete/pdf", headers=lead_headers)
+    assert rep_dl.status_code == 200 and rep_dl.content.startswith(b"%PDF")
+
+    # Delete removes project, DB rows, and stored files
+    del_res = client.delete(f"/api/v1/analyses/{pid}", headers=lead_headers)
+    assert del_res.status_code == 200
+    assert client.get(f"/api/v1/analyses/{pid}", headers=lead_headers).status_code == 404
+    assert client.get(f"/api/v1/documents/{doc_id}/file", headers=lead_headers).status_code == 404
+
+
+def test_edited_mds_and_step2_rebuild_renormalizes():
+    import json
+
+    lead_headers = _auth_headers("lead_test@engiai.io", role="Lead Engineer")
+    pds_bytes = (
+        b"Flow Rate: 150 m3/h\n"
+        b"Discharge Pressure: 12 bar(g)\n"
+        b"Differential Head: 125 m\n"
+        b"Operating Temperature: 80 C\n"
+        b"Casing Material: ASTM A216 WCB\n"
+    )
+    ex = client.post(
+        "/api/v1/temporary/extract",
+        headers=lead_headers,
+        files=[("files", ("pds_norm.txt", io.BytesIO(pds_bytes), "text/plain"))],
+    ).json()
+
+    # Step 2 edit: change Flow Rate value to 360 m3/h without manually updating normalized_value
+    for item in ex["extracted"]:
+        if item["parameter_key"] == "flow_rate":
+            item["value"] = "360"
+            item["original_value"] = "360"
+            item["original_unit"] = "m³/h"
+            item["review_status"] = "Engineer Verified"
+
+    rebuilt = client.post(
+        "/api/v1/temporary/mds-draft",
+        headers=lead_headers,
+        json={"extracted": ex["extracted"], "template_fields": ex.get("template_fields") or None},
+    )
+    assert rebuilt.status_code == 200
+    rebuilt_data = rebuilt.json()
+    flow_mds = next(m for m in rebuilt_data["mds_items"] if m["parameter_key"] == "flow_rate")
+    assert flow_mds["required_value"] == "360"
+    assert flow_mds["normalized_value"] == 100.0
+    assert flow_mds["normalized_unit"] == "L/s"
+
+    # Step 3 direct edit: change Discharge Pressure to 1800 kPa(g) WITHOUT updating stale normalized_value (1200 kPa(g))
+    for m in rebuilt_data["mds_items"]:
+        if m["parameter_key"] == "discharge_pressure":
+            m["required_value"] = "1800"
+            m["unit"] = "kPa(g)"
+            # Deliberately leave m["normalized_value"] stale to verify backend re-normalizes
+
+    vendor_bytes = (
+        b"Vendor Gamma Technical Offer\n"
+        b"Flow Rate: 360 m3/h\n"
+        b"Discharge Pressure: 12 bar(g)\n"
+        b"Differential Head: 125 m\n"
+        b"Operating Temperature: 80 C\n"
+        b"Casing Material: ASTM A216 WCB\n"
+    )
+    ev = client.post(
+        "/api/v1/temporary/evaluate-vendors",
+        headers=lead_headers,
+        data={"mds_items_json": json.dumps(rebuilt_data["mds_items"]), "mds_approved": "true"},
+        files=[("files", ("vendor_gamma.txt", io.BytesIO(vendor_bytes), "text/plain"))],
+    )
+    assert ev.status_code == 200
+    dp_res = next(r for r in ev.json()["tbe"]["results"] if r["parameter_key"] == "discharge_pressure")
+    # 12 bar(g) = 1200 kPa(g) vs edited 1800 kPa(g) must be Deviating (not falsely Compliant against stale 1200)
+    assert dp_res["status"] == "Deviating"
+
+
+def test_scanned_pdf_ocr_and_unavailable_fallback(monkeypatch):
+    import shutil
+    import types
+    import pymupdf
+    from app.services.analysis_engine import parse_uploaded_document_in_memory
+
+    pdf = pymupdf.open()
+    pdf.new_page()
+    blank_pdf_bytes = pdf.tobytes()
+    pdf.close()
+
+    # 1. When tesseract is unavailable, blank scanned PDF fails gracefully with clear message
+    monkeypatch.setattr(shutil, "which", lambda cmd: None)
+    no_ocr = parse_uploaded_document_in_memory("scanned_pds.pdf", blank_pdf_bytes)
+    assert no_ocr["status"] == "Failed"
+    assert no_ocr["extracted"] == []
+    assert "No readable text extracted" in (no_ocr["error"] or "")
+
+    # 2. When tesseract + pytesseract are available, OCR extracts text & flags low confidence
+    fake_pytesseract = types.SimpleNamespace(image_to_string=lambda img: "Flow Rate: 150 m3/h\nDifferential Head: 125 m")
+    monkeypatch.setitem(sys.modules, "pytesseract", fake_pytesseract)
+    monkeypatch.setattr(shutil, "which", lambda cmd: "/usr/bin/tesseract" if cmd == "tesseract" else None)
+
+    with_ocr = parse_uploaded_document_in_memory("scanned_pds.pdf", blank_pdf_bytes)
+    assert with_ocr["status"] == "Completed"
+    assert len(with_ocr["extracted"]) == 2
+    flow_param = next(p for p in with_ocr["extracted"] if p["parameter_key"] == "flow_rate")
+    assert flow_param["extraction_method"] == "ocr"
+    assert flow_param["confidence_score"] < 0.80
+    assert flow_param["review_status"] == "Needs Review"
+    assert "OCR" in (flow_param["flag_reason"] or "")

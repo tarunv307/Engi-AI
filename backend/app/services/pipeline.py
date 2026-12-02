@@ -16,6 +16,7 @@ from app.models import (
     VendorParameter,
 )
 from app.services.extraction import extract_structured_parameters, parse_document_pages
+from app.services.storage import download_file_bytes, materialize_temp_file
 from app.services.validation import run_deterministic_validation
 
 
@@ -31,8 +32,15 @@ def execute_document_pipeline(db: Session, document_id: int, job_id: str) -> Dic
         doc.processing_status = "Processing"
         db.commit()
 
-        # 1. Parse pages/sheets
-        pages = parse_document_pages(doc.storage_path, doc.filename)
+        # 1. Fetch file bytes from persistent storage and parse pages/sheets
+        raw_bytes = download_file_bytes(
+            doc.storage_backend,
+            doc.storage_bucket,
+            doc.object_key,
+            doc.storage_path,
+        )
+        with materialize_temp_file(raw_bytes, doc.filename) as local_path:
+            pages = parse_document_pages(local_path, doc.filename)
         db.query(DocumentPage).filter(DocumentPage.document_id == doc.id).delete()
         total_chars = 0
         for p in pages:
